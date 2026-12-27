@@ -9431,6 +9431,7 @@ void UpdateInputOwnership(HWND window);
 		// SW_SHOWNA, never SW_SHOW: showing this window must not take
 		// activation away from the game.
 		ShowWindow(g_peekWindow, SW_SHOWNA);
+		SetWindowPos(g_peekWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	}
 
 	// `immediate` skips the fade entirely - used when the picker overlay is
