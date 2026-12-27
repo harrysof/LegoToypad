@@ -105,7 +105,7 @@ constexpr int kOverlayWidth = 900;
 	constexpr int kPeekSizeChoiceCount = 4; // Off / Small / Medium / Large
 	constexpr size_t kDefaultPeekSizeChoice = 2; // Medium
 	constexpr int kPeekModeCount = 3; // 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold)
-	constexpr size_t kDefaultPeekMode = 0;
+	constexpr size_t kDefaultPeekMode = 1;
 	// Pad height as a fraction of the monitor's height at Medium, so the HUD
 	// is the same physical size at 1080p and at 4K. The other sizes scale
 	// this by kPeekSizeScales.
@@ -507,11 +507,11 @@ bool swapConfirmBackButtons = false;
 		// screens from everything else already on X.
 		ButtonMask buttonReorganizeRoster = XINPUT_GAMEPAD_X;
 		ButtonMask buttonReorganizeFranchise = XINPUT_GAMEPAD_X;
-		// Held (not tapped) to summon the sneak-peek HUD over the game. The
-		// left trigger by default: nothing else in the picker is bound to it,
-		// and LEGO Dimensions itself only uses it for the shoulder-swap, so
-		// holding it is cheap in-game.
-		ButtonMask buttonSneakPeek = kTriggerLeftButton;
+		// Optional dedicated hold button for the sneak-peek HUD. Unbound (0) by
+		// default so LT stays free for in-game vehicle braking/aiming, while a
+		// short tap of Select/Back opens Quick-Swap and a hold opens the full
+		// catalog. Users can still bind a dedicated hold button in Settings.
+		ButtonMask buttonSneakPeek = 0;
 		// Sneak peek size, 0 = off. Index into kPeekSizeScales.
 		size_t peekSizeChoice = kDefaultPeekSizeChoice;
 		// Sneak peek interaction mode: 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold).
@@ -3425,9 +3425,9 @@ void UpdateInputOwnership(HWND window);
 			"; next navigation + Confirm drops it in a new spot.\n"
 			"ButtonReorganizeRoster=16384\n"
 			"ButtonReorganizeFranchise=16384\n"
-			"; Held, not tapped: the sneak-peek HUD is up for exactly as long as\n"
-			"; this button is down. 65536 is LT.\n"
-			"ButtonSneakPeek=65536\n"
+			"; Optional dedicated button for holding the sneak-peek HUD (0 = unbound;\n"
+			"; short-tap Select/Back opens Quick-Swap and hold opens the full catalog).\n"
+			"ButtonSneakPeek=0\n"
 			"; ButtonStyle picks the button icons/names shown in the UI:\n"
 			"; Auto | Xbox | DualShock4 | Switch | Keyboard. Auto follows the connected\n"
 			"; pad (Xbox wins when several are plugged in), or shows keyboard keys when\n"
@@ -3443,11 +3443,11 @@ void UpdateInputOwnership(HWND window);
 			"; control of its own, so the level is baked into a cached copy of the\n"
 			"; samples. The Settings row offers 100/85/70/55/40.\n"
 			"SoundVolume=70\n"
-			"; SneakPeek is the quick-swap HUD summoned with ButtonSneakPeek (LT / LShift).\n"
+			"; SneakPeek is the quick-swap HUD (short tap Select/Back or Tab; hold opens full catalog).\n"
 			"; 0 = off, 1 = small, 2 = medium, 3 = large.\n"
 			"SneakPeek=2\n"
 			"; SneakPeekMode: 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold).\n"
-			"SneakPeekMode=0\n"
+			"SneakPeekMode=1\n"
 			"; PadSkin names the folder under Assets/Pads whose seven images are drawn\n"
 			"; as the toypad. \"Default\" is the built-in art. Any folder holding the\n"
 			"; same seven filenames (left_upper, center, right_upper, left_lower_left,\n"
@@ -6721,6 +6721,7 @@ void UpdateInputOwnership(HWND window);
 	// forwards keyboard input while suppressing gameplay controller/key input via kInputOwnerProperty.
 	bool g_nativeNonActivatingMode = false;
 	DWORD g_lastToggleTick = 0;
+	bool g_selectWaitRelease = false;
 	HANDLE g_parentProcessHandle = nullptr;
 
 	void UpdateInputOwnership(HWND window)
@@ -8309,6 +8310,11 @@ void UpdateInputOwnership(HWND window);
 		}
 		if (!size)
 			return L"Off";
+		if (g_app.buttonSneakPeek == 0 && g_app.peekMode != 2)
+		{
+			const ButtonMask selectMask = g_app.shortcutControllerMask ? g_app.shortcutControllerMask : XINPUT_GAMEPAD_BACK;
+			return std::wstring(size) + L" (tap " + DescribeControllerMask(selectMask) + L" / Tab)";
+		}
 		const wchar_t* verb = g_app.peekMode == 1 ? L"toggle " : L"hold ";
 		return std::wstring(size) + L" (" + verb +
 			DescribeControllerMask(g_app.buttonSneakPeek) + L" / " + KeyLabel(KeyAction::SneakPeek) + L")";
@@ -9755,7 +9761,8 @@ void UpdateInputOwnership(HWND window);
 				items.push_back({EffectiveConfirmMask(), 0, 0, L"Enter", focused.occupied ? L"Move" : L"Load"});
 				items.push_back({XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_RIGHT_SHOULDER, L"1-3", L"Zone"});
 				items.push_back({XINPUT_GAMEPAD_X, 0, 0, L"Del", focused.occupied ? L"Clear" : L"Catalog"});
-				items.push_back({XINPUT_GAMEPAD_START, 0, 0, L"Tab", L"Full menu"});
+				items.push_back({g_app.shortcutControllerMask ? g_app.shortcutControllerMask : XINPUT_GAMEPAD_BACK, 0, 0, L"Tab", L"Hold: Catalog"});
+				items.push_back({EffectiveBackMask(), 0, 0, L"Esc", L"Close"});
 			}
 
 			const float hintIconH = std::round(22.0f * uiScale);
@@ -10033,10 +10040,10 @@ void UpdateInputOwnership(HWND window);
 			return;
 		}
 
-		if (g_app.peekMode == 1)
+		if (g_app.peekMode == 1 || g_peekToggledOn)
 		{
-			// Toggle Quick-Swap mode: tap Sneak Peek to open/close; also dismiss if
-			// the player Alt-Tabs away from the game.
+			// Toggle Quick-Swap mode (or opened via short-tap Select): stays up until
+			// dismissed with B / Select / Esc, dedicated sneak-peek button, or Alt-Tab.
 			const bool rising = (controllerHeld && !g_peekPrevControllerHeld) ||
 				(keyboardHeld && !g_peekPrevKeyboardHeld);
 			if (rising)
@@ -10136,7 +10143,7 @@ void UpdateInputOwnership(HWND window);
 				if (g_peekWindow)
 					PaintPeekWindow(g_peekWindow);
 			}
-			else if (g_app.peekMode == 1)
+			else if (g_app.peekMode == 1 || g_peekToggledOn)
 			{
 				g_peekToggledOn = false;
 				HidePeekWindow(false);
@@ -10181,7 +10188,7 @@ void UpdateInputOwnership(HWND window);
 				if (g_peekWindow)
 					PaintPeekWindow(g_peekWindow);
 			}
-			else if (g_app.peekMode == 1)
+			else if (g_app.peekMode == 1 || g_peekToggledOn)
 			{
 				g_peekToggledOn = false;
 				HidePeekWindow(false);
@@ -12101,19 +12108,142 @@ void PollController(HWND window)
 			return;
 		}
 
-		// Global toggle: evaluated every tick regardless of focus/visibility so
-		// it also works while the game (not this app) owns the foreground window.
-		// Debounced by 250ms against kPortControllerOpen so Back/Select never
-		// double-toggles when lego_dimensions.exe also relays it over IPC.
-		if (g_app.shortcutType == ShortcutType::Controller && g_app.shortcutControllerMask != 0)
+		// Global controller shortcut (Select/Back by default):
+		//   - While full catalog is open: press closes it immediately.
+		//   - While Quick-Swap HUD is open: short tap closes it, hold (>=350ms) opens full catalog.
+		//   - While hidden (non-PC-port or custom chord): short tap opens Quick-Swap HUD (if enabled
+		//     and interactive), hold (>=350ms) opens full catalog. When lego_dimensions.exe is in
+		//     front with Back/Select, the port handles tap/hold itself and sends kPortControllerOpen.
 		{
-			const bool matchNow = anyConnected && (combinedButtons & g_app.shortcutControllerMask) == g_app.shortcutControllerMask;
-			const bool matchBefore = (previousCombined & g_app.shortcutControllerMask) == g_app.shortcutControllerMask;
-			if (matchNow && !matchBefore && (GetTickCount() - g_lastToggleTick) >= 250)
+			static bool s_selectDown = false;
+			static bool s_selectHoldFired = false;
+			static DWORD s_selectPressTick = 0;
+			constexpr DWORD kSelectHoldMs = 350;
+			const ButtonMask selectMask = g_app.shortcutControllerMask ? g_app.shortcutControllerMask : XINPUT_GAMEPAD_BACK;
+			const bool matchNow = anyConnected && (combinedButtons & selectMask) == selectMask;
+			const bool matchBefore = (previousCombined & selectMask) == selectMask;
+			const DWORD nowTick = GetTickCount();
+
+			if (g_selectWaitRelease)
 			{
-				g_lastToggleTick = GetTickCount();
-				ToggleOverlay(window);
-				return;
+				if (!matchNow)
+					g_selectWaitRelease = false;
+				s_selectDown = false;
+				s_selectHoldFired = false;
+			}
+			else if (g_app.overlayVisible && !g_overlayHiding)
+			{
+				const bool allowOverlayClose = (g_app.shortcutType == ShortcutType::Controller && g_app.shortcutControllerMask != 0) ||
+					g_nativeNonActivatingMode || FindPcPortWindow() != nullptr;
+				if (allowOverlayClose && matchNow && !matchBefore && (nowTick - g_lastToggleTick) >= 250)
+				{
+					g_lastToggleTick = nowTick;
+					g_selectWaitRelease = true;
+					s_selectDown = false;
+					s_selectHoldFired = false;
+					HideOverlay(window);
+					return;
+				}
+			}
+			else if (!g_app.overlayVisible && g_peekShown && !g_peekHiding && IsPeekInteractive())
+			{
+				const bool allowPeekSelect = (g_app.shortcutType == ShortcutType::Controller && g_app.shortcutControllerMask != 0) ||
+					FindPcPortWindow() != nullptr;
+				if (allowPeekSelect)
+				{
+					if (matchNow)
+					{
+						if (!s_selectDown)
+						{
+							s_selectDown = true;
+							s_selectHoldFired = false;
+							s_selectPressTick = nowTick;
+						}
+						else if (!s_selectHoldFired && (nowTick - s_selectPressTick) >= kSelectHoldMs)
+						{
+							s_selectHoldFired = true;
+							g_selectWaitRelease = true;
+							g_lastToggleTick = nowTick;
+							g_app.slotIndex = g_app.peekSlotIndex;
+							g_peekToggledOn = false;
+							HidePeekWindow(true);
+							ShowOverlay(window);
+							return;
+						}
+					}
+					else if (s_selectDown)
+					{
+						s_selectDown = false;
+						if (!s_selectHoldFired && (nowTick - g_lastToggleTick) >= 200)
+						{
+							g_lastToggleTick = nowTick;
+							g_peekToggledOn = false;
+							HidePeekWindow(false);
+							return;
+						}
+						s_selectHoldFired = false;
+					}
+				}
+			}
+			else if (!g_app.overlayVisible && !g_overlayHiding && !g_peekShown &&
+				g_app.shortcutType == ShortcutType::Controller && g_app.shortcutControllerMask != 0)
+			{
+				const HWND pcPort = FindPcPortWindow();
+				const bool portHandlesSelect = pcPort != nullptr && GetForegroundWindow() == pcPort &&
+					g_app.shortcutControllerMask == XINPUT_GAMEPAD_BACK;
+				if (!portHandlesSelect)
+				{
+					const bool canQuickSwap = g_app.peekSizeChoice != 0 && IsPeekInteractive();
+					if (!canQuickSwap)
+					{
+						if (matchNow && !matchBefore && (nowTick - g_lastToggleTick) >= 250)
+						{
+							g_lastToggleTick = nowTick;
+							g_selectWaitRelease = true;
+							ToggleOverlay(window);
+							return;
+						}
+					}
+					else if (matchNow)
+					{
+						if (!s_selectDown)
+						{
+							s_selectDown = true;
+							s_selectHoldFired = false;
+							s_selectPressTick = nowTick;
+						}
+						else if (!s_selectHoldFired && (nowTick - s_selectPressTick) >= kSelectHoldMs)
+						{
+							s_selectHoldFired = true;
+							g_selectWaitRelease = true;
+							g_lastToggleTick = nowTick;
+							ShowOverlay(window);
+							return;
+						}
+					}
+					else if (s_selectDown)
+					{
+						s_selectDown = false;
+						if (!s_selectHoldFired && (nowTick - g_lastToggleTick) >= 250)
+						{
+							g_lastToggleTick = nowTick;
+							g_peekToggledOn = true;
+							ShowPeekWindow();
+							return;
+						}
+						s_selectHoldFired = false;
+					}
+				}
+				else
+				{
+					s_selectDown = false;
+					s_selectHoldFired = false;
+				}
+			}
+			else
+			{
+				s_selectDown = false;
+				s_selectHoldFired = false;
 			}
 		}
 
@@ -13808,13 +13938,57 @@ if (changed)
 		case kPortShowMessage:
 		{
 			const DWORD now = GetTickCount();
-			if ((now - g_lastToggleTick) >= 250)
+			if ((now - g_lastToggleTick) >= 200)
 			{
 				g_lastToggleTick = now;
+				const bool quickSwap = (message == kPortControllerOpen && lParam == 1);
 				if (message == kPortShowMessage)
+				{
+					g_selectWaitRelease = true;
 					ShowOverlay(window);
+				}
+				else if (quickSwap)
+				{
+					if (g_app.overlayVisible && !g_overlayHiding)
+					{
+						HideOverlay(window);
+					}
+					else if (g_app.peekSizeChoice != 0 && IsPeekInteractive())
+					{
+						if (g_peekShown && !g_peekHiding)
+						{
+							g_peekToggledOn = false;
+							HidePeekWindow(false);
+						}
+						else
+						{
+							g_peekToggledOn = true;
+							ShowPeekWindow();
+							if (HWND pcPort = FindPcPortWindow())
+								PostMessageW(pcPort, kPortPanelShown, reinterpret_cast<WPARAM>(window), 0);
+						}
+					}
+					else
+					{
+						ToggleOverlay(window);
+					}
+				}
 				else
-					ToggleOverlay(window);
+				{
+					// Hold Select (lParam == 0): open full catalog directly (or close if already open).
+					g_selectWaitRelease = true;
+					if (g_peekShown && !g_peekHiding)
+					{
+						g_app.slotIndex = g_app.peekSlotIndex;
+						g_peekToggledOn = false;
+						HidePeekWindow(true);
+						ShowOverlay(window);
+					}
+					else
+					{
+						ToggleOverlay(window);
+					}
+				}
 			}
 			return 0;
 		}
