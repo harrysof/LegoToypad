@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -44,6 +45,18 @@ namespace
 	constexpr uint8_t kLoadCommand = 0x01;
 	constexpr uint8_t kRemoveCommand = 0x02;
 	constexpr uint8_t kMoveCommand = 0x03;
+	constexpr uint8_t kSnapshotCommand = 0x05;
+	constexpr uint8_t kSwapCommand = 0x07;
+
+	// Native IPC contract with lego-dimensions-pc (toypad_catalog_protocol.h).
+	constexpr wchar_t kPcPortExeName[] = L"lego_dimensions.exe";
+	constexpr wchar_t kPcPortWindowClass[] = L"LegoDimensionsPcWindow";
+	constexpr wchar_t kInputOwnerProperty[] = L"LegoDimensionsToypadCatalog.InputTarget";
+	constexpr UINT kPortShowMessage = 0x8000 + 73;
+	constexpr UINT kPortOpenRequest = 0x8000 + 74;
+	constexpr UINT kPortControllerOpen = 0x8000 + 75;
+	constexpr UINT kPortPanelShown = 0x8000 + 76;
+	constexpr UINT kSyncSnapshotMessage = WM_APP + 5;
 	// The controller poll used to run on a WM_TIMER. Windows only synthesises
 	// WM_TIMER when the message queue is otherwise empty, and it shares that
 	// lowest priority tier with WM_PAINT - so every millisecond spent painting
@@ -91,6 +104,8 @@ constexpr int kOverlayWidth = 900;
 	// summon it, goes to the game untouched.
 	constexpr int kPeekSizeChoiceCount = 4; // Off / Small / Medium / Large
 	constexpr size_t kDefaultPeekSizeChoice = 2; // Medium
+	constexpr int kPeekModeCount = 3; // 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold)
+	constexpr size_t kDefaultPeekMode = 0;
 	// Pad height as a fraction of the monitor's height at Medium, so the HUD
 	// is the same physical size at 1080p and at 4K. The other sizes scale
 	// this by kPeekSizeScales.
@@ -499,6 +514,10 @@ bool swapConfirmBackButtons = false;
 		ButtonMask buttonSneakPeek = kTriggerLeftButton;
 		// Sneak peek size, 0 = off. Index into kPeekSizeScales.
 		size_t peekSizeChoice = kDefaultPeekSizeChoice;
+		// Sneak peek interaction mode: 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold).
+		size_t peekMode = kDefaultPeekMode;
+		// Focused pad slot inside the interactive Sneak Peek Quick-Swap HUD (0..6).
+		size_t peekSlotIndex = 1;
 		// Held (not tapped) to show the focused character/vehicle's abilities
 		// as a small card - RosterList, PlusPicker, or PadViewer over an
 		// occupied pad. The right trigger by default: kTriggerRightButton was
@@ -523,7 +542,7 @@ bool swapConfirmBackButtons = false;
 		// should look like or cost. Turning it on in Settings starts the poll
 		// thread; turning it off stops it entirely, so nothing talks to the
 		// listener and the pads stay their printed glass art.
-		bool ledMirrorEnabled = false;
+		bool ledMirrorEnabled = true;
 		// UI sound effects (Assets/SFX): a blip when the selection moves and
 		// a different one when something is confirmed.
 		bool soundEffects = true;
@@ -1006,6 +1025,7 @@ bool swapConfirmBackButtons = false;
 		WindowSize,
 		WindowPlacement,
 		SneakPeek,
+		SneakPeekMode,
 		LedMirror,
 		FastLoading,
 		WritableTags,
@@ -1149,8 +1169,18 @@ void UpdateInputOwnership(HWND window);
 	void CancelBindingCapture();
 	void CancelKeyCapture();
 	std::wstring KeyLabel(KeyAction action);
+	HWND FindPcPortWindow();
 	HWND FindRecompiledWindow();
 	bool IsRecompiledRunning();
+	bool IsPeekInteractive();
+	bool IsPeekQuickSwapOwningInput();
+	void CycleSneakPeekMode(int direction);
+	std::wstring DescribeSneakPeekMode();
+	std::vector<uint8_t> LoadFileBytes(const std::filesystem::path& path);
+	std::wstring EntryDisplayName(const RosterEntry& entry);
+
+	void BuildTagIdLookup();
+	bool SyncPadStateFromPort();
 	void ResetSettingsToDefaults();
 	void ApplyOverlayTransparency(HWND window);
 	int CurrentBackgroundResourceId();
@@ -3405,9 +3435,7 @@ void UpdateInputOwnership(HWND window);
 			"; above stay raw XInput numbers.\n"
 			"ButtonStyle=Auto\n"
 			"; ToypadLeds = 1 mirrors the running game's toypad LEDs onto the pads.\n"
-			"; It is off by default: mirroring redraws the pads as bare colour boxes\n"
-			"; and polls the emulator's listener ~30 times a second.\n"
-			"ToypadLeds=0\n"
+			"ToypadLeds=1\n"
 			"; SoundEffects = 1 plays Assets/SFX/Navigate.wav when the highlight moves\n"
 			"; and Select.wav when something is confirmed.\n"
 			"SoundEffects=1\n"
@@ -3415,11 +3443,11 @@ void UpdateInputOwnership(HWND window);
 			"; control of its own, so the level is baked into a cached copy of the\n"
 			"; samples. The Settings row offers 100/85/70/55/40.\n"
 			"SoundVolume=70\n"
-			"; SneakPeek is the click-through HUD you get by HOLDING ButtonSneakPeek\n"
-			"; while the game runs: the same seven pads, drawn over the game, with\n"
-			"; the game still playing (unlike the picker, which pauses input for the\n"
-			"; emulator while it is open). 0 = off, 1 = small, 2 = medium, 3 = large.\n"
+			"; SneakPeek is the quick-swap HUD summoned with ButtonSneakPeek (LT / LShift).\n"
+			"; 0 = off, 1 = small, 2 = medium, 3 = large.\n"
 			"SneakPeek=2\n"
+			"; SneakPeekMode: 0 = Hold Quick-Swap, 1 = Toggle Quick-Swap, 2 = View only (Hold).\n"
+			"SneakPeekMode=0\n"
 			"; PadSkin names the folder under Assets/Pads whose seven images are drawn\n"
 			"; as the toypad. \"Default\" is the built-in art. Any folder holding the\n"
 			"; same seven filenames (left_upper, center, right_upper, left_lower_left,\n"
@@ -3689,6 +3717,8 @@ void UpdateInputOwnership(HWND window);
 			std::to_wstring(g_app.soundVolume).c_str(), iniPath.c_str());
 		WritePrivateProfileStringW(L"Input", L"SneakPeek",
 			std::to_wstring(g_app.peekSizeChoice).c_str(), iniPath.c_str());
+		WritePrivateProfileStringW(L"Input", L"SneakPeekMode",
+			std::to_wstring(g_app.peekMode).c_str(), iniPath.c_str());
 		WritePrivateProfileStringW(L"Input", L"FastLoading",
 			g_app.fastLoading ? L"1" : L"0", iniPath.c_str());
 		WritePrivateProfileStringW(L"Input", L"WritableVehicleTags",
@@ -3724,7 +3754,7 @@ void UpdateInputOwnership(HWND window);
 			static_cast<DWORD>(styleBuffer.size()), iniPath.c_str());
 		g_app.buttonStyleChoice = ButtonStyleChoiceFromIni(styleBuffer.data());
 		g_app.ledMirrorEnabled =
-			GetPrivateProfileIntW(L"Input", L"ToypadLeds", 0, iniPath.c_str()) != 0;
+			GetPrivateProfileIntW(L"Input", L"ToypadLeds", 1, iniPath.c_str()) != 0;
 		g_app.soundEffects =
 			GetPrivateProfileIntW(L"Input", L"SoundEffects", 1, iniPath.c_str()) != 0;
 		g_app.soundVolume = std::clamp(static_cast<int>(GetPrivateProfileIntW(
@@ -3733,6 +3763,10 @@ void UpdateInputOwnership(HWND window);
 			GetPrivateProfileIntW(L"Input", L"SneakPeek",
 				static_cast<INT>(kDefaultPeekSizeChoice), iniPath.c_str())),
 			0, kPeekSizeChoiceCount - 1));
+		g_app.peekMode = static_cast<size_t>(std::clamp(static_cast<int>(
+			GetPrivateProfileIntW(L"Input", L"SneakPeekMode",
+				static_cast<INT>(kDefaultPeekMode), iniPath.c_str())),
+			0, kPeekModeCount - 1));
 		g_app.fastLoading =
 			GetPrivateProfileIntW(L"Input", L"FastLoading", 1, iniPath.c_str()) != 0;
 		g_app.writableVehicleTags =
@@ -4261,11 +4295,86 @@ void UpdateInputOwnership(HWND window);
 		return connected;
 	}
 
-	// Shared connect-send-close for LOAD/REMOVE/MOVE. On failure, errorOut is
-	// set to a message suitable for g_app.status and false is returned.
+	// Persistent keep-alive socket for user commands when talking to lego-dimensions-pc,
+	// falling back transparently to reconnect-per-command for single-shot emulator bridges.
+	SOCKET g_cmdSocket = INVALID_SOCKET;
+	std::atomic<bool> g_pcPortProtocolDetected{false};
+
+	void CloseCmdSocketLocked()
+	{
+		if (g_cmdSocket != INVALID_SOCKET)
+		{
+			closesocket(g_cmdSocket);
+			g_cmdSocket = INVALID_SOCKET;
+		}
+	}
+
+	bool EnsureCmdSocketLocked(int timeoutMs)
+	{
+		if (g_cmdSocket != INVALID_SOCKET)
+			return true;
+		SOCKET clientSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (clientSocket == INVALID_SOCKET)
+			return false;
+		BOOL nodelay = TRUE;
+		setsockopt(clientSocket, IPPROTO_TCP, TCP_NODELAY,
+			reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+		DWORD recvTimeout = static_cast<DWORD>(timeoutMs);
+		setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
+			reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
+		sockaddr_in address{};
+		address.sin_family = AF_INET;
+		address.sin_port = htons(g_app.port);
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (!ConnectWithTimeout(clientSocket, address, timeoutMs))
+		{
+			closesocket(clientSocket);
+			return false;
+		}
+		g_cmdSocket = clientSocket;
+		return true;
+	}
+
+	bool RecvAllSocket(SOCKET s, uint8_t* buffer, size_t length)
+	{
+		size_t received = 0;
+		while (received < length)
+		{
+			const int got = recv(s, reinterpret_cast<char*>(buffer + received),
+				static_cast<int>(length - received), 0);
+			if (got == SOCKET_ERROR || got == 0)
+				return false;
+			received += static_cast<size_t>(got);
+		}
+		return true;
+	}
+
+	// Shared send path for LOAD/REMOVE/MOVE/SWAP. Uses keep-alive when connected
+	// to lego-dimensions-pc (native port) for zero-overhead instant swaps, and
+	// classic connect-send-close for Cemu/RPCS3/shadPS4 bridges.
 	// Caller must already hold g_socketMutex.
 	bool SendToypadMessageLocked(const uint8_t* data, size_t length, std::wstring& errorOut)
 	{
+		const bool keepAlive = FindPcPortWindow() != nullptr || g_pcPortProtocolDetected.load(std::memory_order_relaxed);
+		if (keepAlive)
+		{
+			for (int attempt = 0; attempt < 2; ++attempt)
+			{
+				if (!EnsureCmdSocketLocked(kSocketConnectTimeoutMs))
+				{
+					errorOut = L"Could not connect to LEGO Dimensions PC (127.0.0.1:" +
+						std::to_wstring(g_app.port) + L").";
+					return false;
+				}
+				if (SendAll(g_cmdSocket, data, length))
+					return true;
+				CloseCmdSocketLocked();
+			}
+			errorOut = L"Connection to LEGO Dimensions PC closed before the message was sent.";
+			return false;
+		}
+
+		CloseCmdSocketLocked();
 		SOCKET clientSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 		if (clientSocket == INVALID_SOCKET)
 		{
@@ -4273,6 +4382,9 @@ void UpdateInputOwnership(HWND window);
 			return false;
 		}
 
+		BOOL nodelay = TRUE;
+		setsockopt(clientSocket, IPPROTO_TCP, TCP_NODELAY,
+			reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 		sockaddr_in address{};
 		address.sin_family = AF_INET;
 		address.sin_port = htons(g_app.port);
@@ -4280,7 +4392,7 @@ void UpdateInputOwnership(HWND window);
 		if (!ConnectWithTimeout(clientSocket, address, kSocketConnectTimeoutMs))
 		{
 			closesocket(clientSocket);
-			errorOut = L"Could not connect to the emulator. Enable the Toypad listener in Cemu, RPCS3, shadPS4, or Xenia first.";
+			errorOut = L"Could not connect to the game or emulator. Make sure LEGO Dimensions PC or your emulator Toypad listener is running.";
 			return false;
 		}
 
@@ -4288,8 +4400,199 @@ void UpdateInputOwnership(HWND window);
 		closesocket(clientSocket);
 		if (!sent)
 		{
-			errorOut = L"Connection to the emulator closed before the message was fully sent.";
+			errorOut = L"Connection closed before the message was fully sent.";
 			return false;
+		}
+		return true;
+	}
+
+	// ---------------------------------------------------------------------
+	// Tag ID decoding & live portal snapshot sync (kSnapshot cmd 5)
+	// ---------------------------------------------------------------------
+	std::unordered_map<uint32_t, const RosterEntry*> g_tagIdToEntry;
+	bool g_tagIdMapBuilt = false;
+
+	uint32_t DecodeTagId(const uint8_t* tag, size_t size)
+	{
+		if (!tag || size < kTagSize)
+			return 0;
+		auto load32 = [](const uint8_t* p) -> uint32_t {
+			return static_cast<uint32_t>(p[0]) |
+				(static_cast<uint32_t>(p[1]) << 8) |
+				(static_cast<uint32_t>(p[2]) << 16) |
+				(static_cast<uint32_t>(p[3]) << 24);
+		};
+		// Vehicles/gadgets store plaintext ID at page 0x24 with marker 0x01 at 0x26*4+1.
+		if (tag[0x26 * 4 + 1] == 0x01)
+			return load32(tag + 0x24 * 4);
+
+		// Characters store [id, id] TEA-encrypted at pages 0x24..0x25 with UID-derived key.
+		const uint8_t uid[7] = {tag[0], tag[1], tag[2], tag[4], tag[5], tag[6], tag[7]};
+		static constexpr uint8_t kCharConst[17] = {
+			0xB7, 0xD5, 0xD7, 0xE6, 0xE7, 0xBA, 0x3C, 0xA8, 0xD8,
+			0x75, 0x47, 0x68, 0xCF, 0x23, 0xE9, 0xFE, 0xAA
+		};
+		auto scramble = [&load32](const uint8_t* bytes, int words) -> uint32_t {
+			uint32_t v = 0;
+			for (int i = 0; i < words; ++i)
+				v = load32(bytes + i * 4) + std::rotr(v, 25) + std::rotr(v, 10) - v;
+			return v;
+		};
+		uint32_t key[4]{};
+		for (int i = 0; i < 4; ++i)
+		{
+			uint8_t base[24]{};
+			std::memcpy(base, uid, 7);
+			std::memcpy(base + 7, kCharConst, 17);
+			const int words = 3 + i;
+			base[words * 4 - 1] = 0xAA;
+			key[i] = scramble(base, words);
+		}
+		constexpr uint32_t kDelta = 0x9E3779B9u;
+		uint32_t v0 = load32(tag + 0x24 * 4);
+		uint32_t v1 = load32(tag + 0x24 * 4 + 4);
+		uint32_t sum = kDelta * 32u;
+		for (int i = 0; i < 32; ++i)
+		{
+			v1 -= ((v0 << 4) + key[2]) ^ (v0 + sum) ^ ((v0 >> 5) + key[3]);
+			v0 -= ((v1 << 4) + key[0]) ^ (v1 + sum) ^ ((v1 >> 5) + key[1]);
+			sum -= kDelta;
+		}
+		return (v0 == v1) ? v0 : 0;
+	}
+
+	void BuildTagIdLookup()
+	{
+		if (g_tagIdMapBuilt)
+			return;
+		g_tagIdToEntry.clear();
+		auto registerEntry = [](const RosterEntry& entry) {
+			if (entry.binResourceId <= 0)
+				return;
+			const std::vector<uint8_t> bytes = LoadResourceBytes(entry.binResourceId);
+			const uint32_t id = DecodeTagId(bytes.data(), bytes.size());
+			if (id != 0 && !g_tagIdToEntry.contains(id))
+				g_tagIdToEntry.emplace(id, &entry);
+		};
+		for (size_t i = 0; i < kFranchiseCount; ++i)
+		{
+			for (const auto& character : kFranchises[i].characters)
+				registerEntry(character);
+			for (const auto& vehicle : kFranchises[i].vehicles)
+				for (const auto& build : vehicle.builds)
+					registerEntry(build);
+		}
+		for (const auto& custom : g_customEntries)
+		{
+			if (custom.binResourceId < 0)
+			{
+				const size_t pathIndex = static_cast<size_t>(-custom.binResourceId - 1);
+				if (pathIndex < g_customBinPaths.size())
+				{
+					const auto bytes = LoadFileBytes(g_customBinPaths[pathIndex]);
+					const uint32_t id = DecodeTagId(bytes.data(), bytes.size());
+					if (id != 0 && !g_tagIdToEntry.contains(id))
+						g_tagIdToEntry.emplace(id, &custom);
+				}
+			}
+		}
+		g_tagIdMapBuilt = true;
+	}
+
+	uint32_t SlotCurrentTagId(const PadSlot& slot)
+	{
+		if (!slot.occupied || slot.binResourceId == 0)
+			return 0;
+		if (slot.binResourceId > 0)
+		{
+			const auto bytes = LoadResourceBytes(slot.binResourceId);
+			return DecodeTagId(bytes.data(), bytes.size());
+		}
+		const size_t pathIndex = static_cast<size_t>(-slot.binResourceId - 1);
+		if (pathIndex < g_customBinPaths.size())
+		{
+			const auto bytes = LoadFileBytes(g_customBinPaths[pathIndex]);
+			return DecodeTagId(bytes.data(), bytes.size());
+		}
+		return 0;
+	}
+
+	// Queries lego-dimensions-pc for live portal occupancy (cmd 5 = kSnapshot)
+	// so portal.json restored figures or changes made elsewhere show up immediately.
+	bool SyncPadStateFromPort()
+	{
+		if (!g_tagIdMapBuilt)
+			BuildTagIdLookup();
+		std::array<uint8_t, 2 + 7 * 5> resp{};
+		bool ok = false;
+		{
+			std::lock_guard lock(g_socketMutex);
+			const uint8_t req[5] = {kSnapshotCommand, 0, 0, 0, 0};
+			for (int attempt = 0; attempt < 2; ++attempt)
+			{
+				if (!EnsureCmdSocketLocked(80))
+					break;
+				if (SendAll(g_cmdSocket, req, sizeof(req)) &&
+					RecvAllSocket(g_cmdSocket, resp.data(), resp.size()) &&
+					resp[0] == 'T' && resp[1] == 1)
+				{
+					ok = true;
+					g_pcPortProtocolDetected.store(true, std::memory_order_relaxed);
+					break;
+				}
+				CloseCmdSocketLocked();
+			}
+		}
+		if (!ok)
+			return false;
+
+		bool changed = false;
+		for (size_t i = 0; i < 7; ++i)
+		{
+			const uint8_t* slotData = resp.data() + 2 + i * 5;
+			const uint8_t pad = slotData[0];
+			const uint32_t id = static_cast<uint32_t>(slotData[1]) |
+				(static_cast<uint32_t>(slotData[2]) << 8) |
+				(static_cast<uint32_t>(slotData[3]) << 16) |
+				(static_cast<uint32_t>(slotData[4]) << 24);
+			PadSlot& dst = g_app.padState[i];
+			if (pad == 0 || id == 0)
+			{
+				if (dst.occupied)
+				{
+					dst = PadSlot{};
+					changed = true;
+				}
+				continue;
+			}
+			// Keep existing metadata if this slot already tracks the same figure ID.
+			if (dst.occupied && SlotCurrentTagId(dst) == id)
+				continue;
+			const auto it = g_tagIdToEntry.find(id);
+			if (it != g_tagIdToEntry.end() && it->second)
+			{
+				const RosterEntry& entry = *it->second;
+				dst.occupied = true;
+				dst.figureName = EntryDisplayName(entry);
+				dst.binResourceId = entry.binResourceId;
+				dst.portraitResourceId = entry.portraitResourceId;
+				dst.ringColor = entry.ringColor;
+				dst.stableId = entry.stableId;
+				dst.buildNumber = entry.buildNumber;
+			}
+			else
+			{
+				dst = PadSlot{};
+				dst.occupied = true;
+				dst.figureName = L"Figure #" + std::to_wstring(id);
+				dst.ringColor = RGB(120, 195, 255);
+			}
+			changed = true;
+		}
+		if (changed)
+		{
+			if (g_app.overlayVisible && g_mainWindow)
+				InvalidateRect(g_mainWindow, nullptr, FALSE);
 		}
 		return true;
 	}
@@ -4471,6 +4774,18 @@ void UpdateInputOwnership(HWND window);
 		return SendToypadMessage(message.data(), message.size(), errorOut);
 	}
 
+	bool SendSwapSlotToSlot(size_t sourceIndex, size_t destIndex, std::wstring& errorOut)
+	{
+		std::array<uint8_t, 5> message{};
+		message[0] = kSwapCommand;
+		message[1] = kSlots[destIndex].pad;
+		message[2] = kSlots[destIndex].index;
+		message[3] = kSlots[sourceIndex].pad;
+		message[4] = kSlots[sourceIndex].index;
+
+		return SendToypadMessage(message.data(), message.size(), errorOut);
+	}
+
 	bool SendClearSlot(size_t slotIndex, std::wstring& errorOut)
 	{
 		std::array<uint8_t, 5> message{}; // bytes 3-4 stay zero: reserved for LOAD/REMOVE
@@ -4600,37 +4915,46 @@ void UpdateInputOwnership(HWND window);
 			return;
 		}
 
+		const PadSlot sourceSlot = g_app.padState[sourceIndex];
+		const PadSlot destSlot = g_app.padState[destIndex];
+		const bool atomicSwap = destIndex != sourceIndex && destSlot.occupied &&
+			(FindPcPortWindow() != nullptr || g_pcPortProtocolDetected.load(std::memory_order_relaxed));
+
 		std::wstring error;
-		if (!SendMoveSlotToSlot(sourceIndex, destIndex, error))
+		const bool sent = atomicSwap
+			? SendSwapSlotToSlot(sourceIndex, destIndex, error)
+			: SendMoveSlotToSlot(sourceIndex, destIndex, error);
+		if (!sent)
 		{
 			g_app.status = error;
 			return;
 		}
 		// Covers all three outcomes below (plain move, swap, and the
-		// same-pad refresh) - each is a MOVE wire message that just
+		// same-pad refresh) - each is a MOVE/SWAP wire message that just
 		// succeeded, which is exactly what this sound confirms.
 		PlayMoveSound();
 
-		const PadSlot sourceSlot = g_app.padState[sourceIndex];
-		const PadSlot destSlot = g_app.padState[destIndex];
 		const std::wstring movedName = sourceSlot.figureName;
 		if (destIndex != sourceIndex)
 		{
 			if (destSlot.occupied)
 			{
-				const bool reloaded = SendLoadResourceToSlot(destSlot.binResourceId, destSlot.stableId,
-					destSlot.buildNumber, sourceIndex, error);
-				if (!reloaded)
+				if (!atomicSwap)
 				{
-					g_app.padState[destIndex] = sourceSlot;
-					g_app.padState[sourceIndex] = PadSlot{};
-					g_app.status = L"MOVE sent, but swap reload failed: " + error;
-					if (updateUi)
+					const bool reloaded = SendLoadResourceToSlot(destSlot.binResourceId, destSlot.stableId,
+						destSlot.buildNumber, sourceIndex, error);
+					if (!reloaded)
 					{
-						g_app.selectingMoveDestination = false;
-						g_app.screen = Screen::PadViewer;
+						g_app.padState[destIndex] = sourceSlot;
+						g_app.padState[sourceIndex] = PadSlot{};
+						g_app.status = L"MOVE sent, but swap reload failed: " + error;
+						if (updateUi)
+						{
+							g_app.selectingMoveDestination = false;
+							g_app.screen = Screen::PadViewer;
+						}
+						return;
 					}
-					return;
 				}
 
 				g_app.padState[destIndex] = sourceSlot;
@@ -6392,23 +6716,31 @@ void UpdateInputOwnership(HWND window);
 	// Overlay show / hide (forward-declared above for the screen transitions)
 	// ---------------------------------------------------------------------
 
+	// Native non-activating mode: active while the overlay is shown over lego_dimensions.exe,
+	// so the game keeps Windows foreground focus (no fullscreen flicker or Alt hacks) and
+	// forwards keyboard input while suppressing gameplay controller/key input via kInputOwnerProperty.
+	bool g_nativeNonActivatingMode = false;
+	DWORD g_lastToggleTick = 0;
+	HANDLE g_parentProcessHandle = nullptr;
+
 	void UpdateInputOwnership(HWND window)
 	{
-		if (!g_inputOwnershipEvent)
-			return;
-
-		// Ownership is keyed to the overlay being visible, not to it holding
-		// foreground focus. Requiring focus was how input leaked to Cemu:
-		// SetForegroundWindow can be refused from a background process (games
-		// frequently re-grab focus), so the event silently stayed clear and
-		// Cemu kept reading the pad. There is never a reason to let the game
-		// receive input while the picker is up, so visibility is the right
-		// condition.
-		const bool ownsInput = g_app.overlayVisible;
-		if (ownsInput)
-			SetEvent(g_inputOwnershipEvent);
-		else
-			ResetEvent(g_inputOwnershipEvent);
+		const bool ownsInput = g_app.overlayVisible || IsPeekQuickSwapOwningInput();
+		if (g_inputOwnershipEvent)
+		{
+			if (ownsInput)
+				SetEvent(g_inputOwnershipEvent);
+			else
+				ResetEvent(g_inputOwnershipEvent);
+		}
+		if (window)
+		{
+			HWND pcPort = FindPcPortWindow();
+			if (ownsInput && pcPort)
+				SetPropW(window, kInputOwnerProperty, pcPort);
+			else
+				RemovePropW(window, kInputOwnerProperty);
+		}
 	}
 
 	// Windows normally refuses SetForegroundWindow() calls that don't originate
@@ -6492,6 +6824,14 @@ void UpdateInputOwnership(HWND window);
 		HWND found = nullptr;
 	};
 
+	HWND FindPcPortWindow()
+	{
+		HWND w = FindWindowW(kPcPortWindowClass, nullptr);
+		if (w && IsWindowVisible(w))
+			return w;
+		return nullptr;
+	}
+
 	bool IsRecompiledProcess(DWORD pid)
 	{
 		static DWORD s_lastMatchPid = 0;
@@ -6507,7 +6847,8 @@ void UpdateInputOwnership(HWND window);
 		if (!ok)
 			return false;
 		const std::filesystem::path image(std::wstring(buffer.data(), size));
-		if (_wcsicmp(image.filename().c_str(), kRecompiledExeName) != 0)
+		const wchar_t* fname = image.filename().c_str();
+		if (_wcsicmp(fname, kPcPortExeName) != 0 && _wcsicmp(fname, kRecompiledExeName) != 0)
 			return false;
 		s_lastMatchPid = pid;
 		return true;
@@ -6529,6 +6870,8 @@ void UpdateInputOwnership(HWND window);
 
 	HWND FindRecompiledWindow()
 	{
+		if (HWND pcPort = FindPcPortWindow())
+			return pcPort;
 		RecompiledSearch search;
 		EnumWindows(FindRecompiledWindowProc, reinterpret_cast<LPARAM>(&search));
 		return search.found;
@@ -6574,6 +6917,21 @@ void UpdateInputOwnership(HWND window);
 		const int monitorHeight = info.rcMonitor.bottom - info.rcMonitor.top;
 		int x = info.rcMonitor.left + (monitorWidth - overlayWidth) / 2;
 		int y = info.rcMonitor.top + (monitorHeight - overlayHeight) / 2;
+		if (HWND pcPort = FindPcPortWindow(); pcPort && !IsIconic(pcPort))
+		{
+			RECT clientRect{};
+			if (GetClientRect(pcPort, &clientRect))
+			{
+				POINT tl{clientRect.left, clientRect.top};
+				POINT br{clientRect.right, clientRect.bottom};
+				if (ClientToScreen(pcPort, &tl) && ClientToScreen(pcPort, &br) &&
+					(br.x - tl.x) >= overlayWidth / 2 && (br.y - tl.y) >= overlayHeight / 2)
+				{
+					x = tl.x + ((br.x - tl.x) - overlayWidth) / 2;
+					y = tl.y + ((br.y - tl.y) - overlayHeight) / 2;
+				}
+			}
+		}
 
 		// A draggable overlay comes back exactly where it was dropped, but
 		// only if enough of it would still be reachable there. A monitor
@@ -6632,7 +6990,10 @@ void UpdateInputOwnership(HWND window);
 		}
 
 		const HWND currentForeground = GetForegroundWindow();
-		if (HWND recompiled = FindRecompiledWindow())
+		const HWND pcPort = FindPcPortWindow();
+		if (pcPort)
+			g_app.previousForegroundWindow = pcPort;
+		else if (HWND recompiled = FindRecompiledWindow())
 			g_app.previousForegroundWindow = recompiled; // also centres the picker on the game's monitor
 		else if (currentForeground && currentForeground != window)
 			g_app.previousForegroundWindow = currentForeground;
@@ -6642,13 +7003,33 @@ void UpdateInputOwnership(HWND window);
 		// rather than fading out behind the overlay.
 		HidePeekWindow(true);
 
+		// Sync live portal state from lego-dimensions-pc (restored portal.json figures, etc.).
+		if (pcPort || g_pcPortProtocolDetected.load(std::memory_order_relaxed))
+			SyncPadStateFromPort();
+
 		PositionOverlayWindow(window);
 		// Assert input ownership before the window becomes visible so there
-		// is no tick where Cemu can read the controller while the picker is
+		// is no tick where the game can read the controller while the picker is
 		// showing (the 16ms poll alone was too slow for that handoff).
 		g_app.overlayVisible = true;
 		g_overlayHiding = false;
 		g_tickIntervalMs.store(kTickIntervalVisibleMs, std::memory_order_relaxed);
+		g_lastToggleTick = GetTickCount();
+
+		// When lego_dimensions.exe is running and in front, stay non-activating so the
+		// game never loses foreground focus (zero fullscreen flicker, zero Alt hacks).
+		g_nativeNonActivatingMode = (pcPort != nullptr && (!currentForeground || currentForeground == pcPort));
+		LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+		if (g_nativeNonActivatingMode)
+		{
+			if ((exStyle & WS_EX_NOACTIVATE) == 0)
+				SetWindowLongPtrW(window, GWL_EXSTYLE, exStyle | WS_EX_NOACTIVATE);
+		}
+		else if ((exStyle & WS_EX_NOACTIVATE) != 0)
+		{
+			SetWindowLongPtrW(window, GWL_EXSTYLE, exStyle & ~WS_EX_NOACTIVATE);
+		}
+
 		// The very first frame has to be the faded-in one, so the fade is
 		// armed before the window is shown - otherwise ShowWindow presents
 		// the previous frame at full alpha for a beat.
@@ -6660,11 +7041,23 @@ void UpdateInputOwnership(HWND window);
 			g_screenFadeStart = 1;
 		UpdateInputOwnership(window);
 		Paint(window);
-		ShowWindow(window, SW_SHOW);
-		ForceForegroundWindow(window);
-		g_returnFocusOnHide = true;
-		g_hadFocusSinceShow = GetForegroundWindow() == window;
-		g_focusRetryTicks = 30; // ~0.5 s at the visible tick rate
+		if (g_nativeNonActivatingMode)
+		{
+			ShowWindow(window, SW_SHOWNA);
+			SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			PostMessageW(pcPort, kPortPanelShown, reinterpret_cast<WPARAM>(window), 0);
+			g_returnFocusOnHide = false;
+			g_hadFocusSinceShow = true;
+			g_focusRetryTicks = 0;
+		}
+		else
+		{
+			ShowWindow(window, SW_SHOW);
+			ForceForegroundWindow(window);
+			g_returnFocusOnHide = true;
+			g_hadFocusSinceShow = GetForegroundWindow() == window;
+			g_focusRetryTicks = 30; // ~0.5 s at the visible tick rate
+		}
 		InvalidateRect(window, nullptr, FALSE);
 	}
 
@@ -6691,6 +7084,20 @@ void UpdateInputOwnership(HWND window);
 		if (!g_overlayHiding)
 			return;
 		g_overlayHiding = false;
+		const bool wasNativeNonActivating = g_nativeNonActivatingMode;
+		g_nativeNonActivatingMode = false;
+		if (wasNativeNonActivating)
+		{
+			ShowWindow(window, SW_HIDE);
+			g_app.overlayVisible = false;
+			if (!IsPeekQuickSwapOwningInput())
+				g_tickIntervalMs.store(kTickIntervalHiddenMs, std::memory_order_relaxed);
+			g_windowFadeStart = 0;
+			g_lastToggleTick = GetTickCount();
+			UpdateInputOwnership(window);
+			g_returnFocusOnHide = true;
+			return;
+		}
 		// Focus goes to the game BEFORE the picker hides. While the picker
 		// is still the foreground window this process is allowed to hand the
 		// foreground on; once it is hidden Windows has already given focus
@@ -6702,8 +7109,10 @@ void UpdateInputOwnership(HWND window);
 			ForceForegroundWindow(returnTo);
 		ShowWindow(window, SW_HIDE);
 		g_app.overlayVisible = false;
-		g_tickIntervalMs.store(kTickIntervalHiddenMs, std::memory_order_relaxed);
+		if (!IsPeekQuickSwapOwningInput())
+			g_tickIntervalMs.store(kTickIntervalHiddenMs, std::memory_order_relaxed);
 		g_windowFadeStart = 0;
+		g_lastToggleTick = GetTickCount();
 		// Release ownership only once the overlay is really hidden, so the
 		// very button press that closed it never reaches the game either.
 		UpdateInputOwnership(window);
@@ -7684,49 +8093,73 @@ void UpdateInputOwnership(HWND window);
 			InvalidateRect(g_mainWindow, nullptr, FALSE);
 	}
 
-	// One GET_LED round trip. Caller must hold g_socketMutex; this never blocks
-	// longer than kLedPollConnectTimeoutMs + kLedPollRecvTimeoutMs, so a user
-	// send waiting on the same mutex is never parked behind a dead listener.
-	void PollLedSnapshotOnce(HWND window)
+	// One GET_LED round trip. When talking to lego-dimensions-pc, keeps its own
+	// persistent keep-alive TCP socket (the port handles concurrent clients), so
+	// LED polling adds zero socket churn and never stalls user commands.
+	bool PollLedSnapshotOnce(HWND window, SOCKET& persistentSocket, bool& useKeepAlive)
 	{
-		const SOCKET clientSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (clientSocket == INVALID_SOCKET)
-			return;
-
-		DWORD recvTimeout = kLedPollRecvTimeoutMs;
-		setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
-			reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
-
-		sockaddr_in address{};
-		address.sin_family = AF_INET;
-		address.sin_port = htons(g_app.port);
-		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		if (!ConnectWithTimeout(clientSocket, address, kLedPollConnectTimeoutMs))
+		const bool wantKeepAlive = FindPcPortWindow() != nullptr || g_pcPortProtocolDetected.load(std::memory_order_relaxed);
+		if (useKeepAlive && !wantKeepAlive && persistentSocket != INVALID_SOCKET)
 		{
-			closesocket(clientSocket);
-			return;
+			closesocket(persistentSocket);
+			persistentSocket = INVALID_SOCKET;
 		}
+		useKeepAlive = wantKeepAlive;
+
+		auto openSocket = [&]() -> SOCKET {
+			SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			if (s == INVALID_SOCKET)
+				return INVALID_SOCKET;
+			BOOL nodelay = TRUE;
+			setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+				reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+			DWORD recvTimeout = kLedPollRecvTimeoutMs;
+			setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+				reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
+			sockaddr_in address{};
+			address.sin_family = AF_INET;
+			address.sin_port = htons(g_app.port);
+			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			if (!ConnectWithTimeout(s, address, kLedPollConnectTimeoutMs))
+			{
+				closesocket(s);
+				return INVALID_SOCKET;
+			}
+			return s;
+		};
 
 		const uint8_t request[kLedPollHeaderSize] = {kGetLedCommand, 0, 0, 0, 0};
-		bool ok = SendAll(clientSocket, request, sizeof(request));
 		std::array<uint8_t, kLedResponseSize> response{};
-		if (ok)
+		bool ok = false;
+
+		if (useKeepAlive)
 		{
-			size_t received = 0;
-			while (received < response.size())
+			for (int attempt = 0; attempt < 2; ++attempt)
 			{
-				const int got = recv(clientSocket,
-					reinterpret_cast<char*>(response.data() + received),
-					static_cast<int>(response.size() - received), 0);
-				if (got == SOCKET_ERROR || got == 0)
+				if (persistentSocket == INVALID_SOCKET)
+					persistentSocket = openSocket();
+				if (persistentSocket == INVALID_SOCKET)
+					return false;
+				if (SendAll(persistentSocket, request, sizeof(request)) &&
+					RecvAllSocket(persistentSocket, response.data(), response.size()))
 				{
-					ok = false;
+					ok = true;
 					break;
 				}
-				received += static_cast<size_t>(got);
+				closesocket(persistentSocket);
+				persistentSocket = INVALID_SOCKET;
 			}
 		}
-		closesocket(clientSocket);
+		else
+		{
+			SOCKET clientSocket = openSocket();
+			if (clientSocket == INVALID_SOCKET)
+				return false;
+			ok = SendAll(clientSocket, request, sizeof(request)) &&
+				RecvAllSocket(clientSocket, response.data(), response.size());
+			closesocket(clientSocket);
+		}
+
 		// The version byte guards against a stale build on either end
 		// silently misreading a different-sized snapshot (v1 was 30
 		// bytes with no fromR/G/B; see TOYPAD_LED_PROTOCOL.md).
@@ -7752,36 +8185,52 @@ void UpdateInputOwnership(HWND window);
 			}
 			if (!PostMessageW(window, kLedMessage, reinterpret_cast<WPARAM>(frame), 0))
 				delete frame;
+			return true;
 		}
+		return false;
 	}
 
 	void LedPollThread(HWND window)
 	{
+		SOCKET persistentSocket = INVALID_SOCKET;
+		bool useKeepAlive = false;
+		bool wasConnected = false;
+
 		while (g_ledPollRunning)
 		{
-			// Yield to the player: skip this cycle outright while a LOAD/MOVE/
-			// CLEAR is in flight, and for a short grace window after the last
-			// one landed, so the game registers the new pad state without the
-			// mirror's traffic in the way.
-			if (g_userToypadCommandPending.load(std::memory_order_acquire) ||
+			const bool nativePort = FindPcPortWindow() != nullptr || g_pcPortProtocolDetected.load(std::memory_order_relaxed);
+			// Yield to the player on legacy single-threaded emulator listeners;
+			// lego-dimensions-pc serves concurrent clients with non-blocking GET_LED.
+			if (!nativePort && (g_userToypadCommandPending.load(std::memory_order_acquire) ||
 				GetTickCount() - g_lastUserToypadCommandTick.load(std::memory_order_relaxed) <
-					static_cast<DWORD>(kLedPollQuietAfterUserCommandMs))
+					static_cast<DWORD>(kLedPollQuietAfterUserCommandMs)))
 			{
 				Sleep(kLedPollIntervalMs);
 				continue;
 			}
+			bool connectedNow = false;
+			if (nativePort)
+			{
+				connectedNow = PollLedSnapshotOnce(window, persistentSocket, useKeepAlive);
+			}
+			else
 			{
 				std::lock_guard lock(g_socketMutex);
-				// Re-check once the lock is held: a command may have been raised
-				// while this thread was waiting its turn. If so, give up this
-				// cycle rather than keep the listener occupied.
 				if (!g_userToypadCommandPending.load(std::memory_order_acquire))
-					PollLedSnapshotOnce(window);
+					connectedNow = PollLedSnapshotOnce(window, persistentSocket, useKeepAlive);
 			}
+			if (connectedNow && !wasConnected)
+			{
+				// Just connected (e.g. game booted after LegoToypad started): sync portal.json slots!
+				PostMessageW(window, kSyncSnapshotMessage, 0, 0);
+			}
+			wasConnected = connectedNow;
 			if (!g_ledPollRunning)
 				break;
 			Sleep(kLedPollIntervalMs);
 		}
+		if (persistentSocket != INVALID_SOCKET)
+			closesocket(persistentSocket);
 	}
 
 	void StartLedPoll(HWND window)
@@ -7860,11 +8309,30 @@ void UpdateInputOwnership(HWND window);
 		}
 		if (!size)
 			return L"Off";
-		// The hold button rides along in the value, because a size on its own
-		// says nothing about how the HUD is summoned - and the row for the
-		// binding itself sits several categories further down the list.
-		return std::wstring(size) + L" (hold " +
+		const wchar_t* verb = g_app.peekMode == 1 ? L"toggle " : L"hold ";
+		return std::wstring(size) + L" (" + verb +
 			DescribeControllerMask(g_app.buttonSneakPeek) + L" / " + KeyLabel(KeyAction::SneakPeek) + L")";
+	}
+
+	std::wstring DescribeSneakPeekMode()
+	{
+		switch (g_app.peekMode)
+		{
+		case 0: return L"Quick-Swap (Hold)";
+		case 1: return L"Quick-Swap (Toggle)";
+		case 2: return L"View only (Hold)";
+		default: return L"Quick-Swap (Hold)";
+		}
+	}
+
+	void CycleSneakPeekMode(int direction)
+	{
+		const size_t count = static_cast<size_t>(kPeekModeCount);
+		const size_t step = direction < 0 ? count - 1 : 1;
+		g_app.peekMode = (g_app.peekMode + step) % count;
+		HidePeekWindow(true);
+		SaveInputSettingsToIni();
+		g_app.status = L"Sneak peek mode: " + DescribeSneakPeekMode();
 	}
 
 	void CycleSneakPeek(int direction)
@@ -8125,6 +8593,8 @@ void UpdateInputOwnership(HWND window);
 		row(SettingAction::WindowPlacement, L"Window", DescribeWindowPlacement());
 		row(SettingAction::SneakPeek, L"Sneak peek", DescribeSneakPeek(),
 			ToneForSwitch(g_app.peekSizeChoice != 0));
+		row(SettingAction::SneakPeekMode, L"Sneak peek mode", DescribeSneakPeekMode(),
+			ToneForSwitch(g_app.peekMode != 2));
 		row(SettingAction::LedMirror, L"Toypad LEDs", DescribeLedMirror(),
 			ToneForSwitch(g_app.ledMirrorEnabled));
 
@@ -8165,9 +8635,12 @@ void UpdateInputOwnership(HWND window);
 		}
 
 		heading(L"System");
-		const bool recompiledRunning = IsRecompiledRunning();
-		row(SettingAction::RecompiledStatus, L"Dimensions Recompiled",
-			recompiledRunning ? L"Running" : L"Not running", ToneForSwitch(recompiledRunning));
+		const bool pcPortRunning = FindPcPortWindow() != nullptr;
+		const bool recompiledRunning = pcPortRunning || IsRecompiledRunning();
+		row(SettingAction::RecompiledStatus,
+			pcPortRunning ? L"LEGO Dimensions PC" : L"Dimensions Recompiled",
+			pcPortRunning ? L"Connected (native)" : (recompiledRunning ? L"Running" : L"Not running"),
+			ToneForSwitch(recompiledRunning));
 		row(SettingAction::WritableTags, L"Writable vehicle tags", DescribeWritableVehicleTags(),
 			ToneForSwitch(g_app.writableVehicleTags));
 		row(SettingAction::ClearAllPads, L"Clear all pads", {});
@@ -8277,6 +8750,7 @@ void UpdateInputOwnership(HWND window);
 		case SettingAction::Opacity: CycleOpacity(direction); break;
 		case SettingAction::WindowPlacement: ToggleWindowDraggable(); break;
 		case SettingAction::SneakPeek: CycleSneakPeek(direction); break;
+		case SettingAction::SneakPeekMode: CycleSneakPeekMode(direction); break;
 		case SettingAction::LedMirror: ToggleLedMirror(); break;
 		case SettingAction::FastLoading: ToggleFastLoading(); break;
 		case SettingAction::WritableTags: ToggleWritableVehicleTags(); break;
@@ -8589,10 +9063,177 @@ void UpdateInputOwnership(HWND window);
 	bool g_peekShown = false;   // window is up (possibly mid fade-out)
 	bool g_peekHiding = false;
 	DWORD g_peekFadeStart = 0;
-	// Screen-space geometry of the seven pads for the monitor the HUD is
+	// Interactive Quick-Swap HUD state: lets players move/swap/clear figures
+	// directly from the Sneak Peek HUD using a controller (or keyboard) without
+	// opening the full picker or touching mouse/keyboard.
+	bool g_peekToggledOn = false;
+	bool g_peekHoldingSource = false;
+	size_t g_peekMoveSourceIndex = 0;
+	DWORD g_peekTapStart = 0;
+	bool g_peekPrevControllerHeld = false;
+	bool g_peekPrevKeyboardHeld = false;
+	// Screen-space geometry of the seven pads for the monitor/game viewport the HUD is
 	// currently spread across; rebuilt on every show, so a resolution change
 	// or a move to another monitor is picked up automatically.
 	std::array<RECT, 7> g_peekCells{};
+
+	bool PeekTapActive()
+	{
+		return g_peekTapStart != 0 && GetTickCount() - g_peekTapStart < kSelectionTapMs;
+	}
+
+	void TriggerPeekTap()
+	{
+		g_peekTapStart = GetTickCount();
+		if (g_peekTapStart == 0)
+			g_peekTapStart = 1;
+	}
+
+	float PeekTapAmount()
+	{
+		if (!PeekTapActive())
+			return 0.0f;
+		const float t = std::clamp(
+			static_cast<float>(GetTickCount() - g_peekTapStart) / static_cast<float>(kSelectionTapMs),
+			0.0f, 1.0f);
+		return std::pow(std::sin(3.14159265f * std::pow(t, 0.6f)), 1.5f);
+	}
+
+	float PeekTapScale()
+	{
+		return 1.0f + kSelectionTapScale * PeekTapAmount();
+	}
+
+	float PeekGlowAlpha()
+	{
+		return kSelectionGlowRest + (1.0f - kSelectionGlowRest) * PeekTapAmount();
+	}
+
+	bool IsPeekInteractive()
+	{
+		return g_app.peekMode != 2;
+	}
+
+	bool IsPeekQuickSwapOwningInput()
+	{
+		return g_peekShown && !g_peekHiding && IsPeekInteractive();
+	}
+
+	void PaintPeekWindow(HWND window);
+
+	void PeekSendToZone(uint8_t targetPad)
+	{
+		const size_t src = g_peekHoldingSource ? g_peekMoveSourceIndex : g_app.peekSlotIndex;
+		if (src >= 7 || !g_app.padState[src].occupied)
+			return;
+
+		size_t dest = src;
+		if (targetPad == 1)
+		{
+			dest = 1; // Center pad (moves, swaps if occupied, or re-seats if already center)
+		}
+		else
+		{
+			const std::array<size_t, 3> zoneSlots = (targetPad == 2)
+				? std::array<size_t, 3>{0, 3, 4}
+				: std::array<size_t, 3>{2, 5, 6};
+			bool foundEmpty = false;
+			for (size_t c : zoneSlots)
+			{
+				if (c != src && !g_app.padState[c].occupied)
+				{
+					dest = c;
+					foundEmpty = true;
+					break;
+				}
+			}
+			if (!foundEmpty)
+			{
+				const bool alreadyInZone = (kSlots[src].pad == targetPad);
+				dest = alreadyInZone ? src : zoneSlots[0];
+			}
+		}
+
+		MoveSlotToSlot(src, dest, false);
+		g_peekHoldingSource = false;
+		g_app.peekSlotIndex = dest;
+		TriggerPeekTap();
+		if (g_peekShown && g_peekWindow)
+			PaintPeekWindow(g_peekWindow);
+	}
+
+	void PeekConfirmAction(HWND window)
+	{
+		const size_t idx = g_app.peekSlotIndex;
+		if (!g_peekHoldingSource)
+		{
+			if (g_app.padState[idx].occupied)
+			{
+				g_peekHoldingSource = true;
+				g_peekMoveSourceIndex = idx;
+				PlaySelectSound();
+			}
+			else
+			{
+				// Empty slot -> jump straight into the full catalog browse screen for this pad.
+				g_app.slotIndex = idx;
+				g_peekToggledOn = false;
+				HidePeekWindow(true);
+				ShowOverlay(window);
+				OpenBrowseScreen();
+				InvalidateRect(window, nullptr, FALSE);
+				return;
+			}
+		}
+		else
+		{
+			MoveSlotToSlot(g_peekMoveSourceIndex, idx, false);
+			g_peekHoldingSource = false;
+			TriggerPeekTap();
+		}
+		if (g_peekShown && g_peekWindow)
+			PaintPeekWindow(g_peekWindow);
+	}
+
+	void PeekClearOrLoadAction(HWND window)
+	{
+		const size_t idx = g_app.peekSlotIndex;
+		if (g_app.padState[idx].occupied)
+		{
+			ClearSlot(idx, false);
+			g_peekHoldingSource = false;
+			PlayRemoveSound();
+			if (g_peekShown && g_peekWindow)
+				PaintPeekWindow(g_peekWindow);
+		}
+		else
+		{
+			g_app.slotIndex = idx;
+			g_peekToggledOn = false;
+			HidePeekWindow(true);
+			ShowOverlay(window);
+			OpenBrowseScreen();
+			InvalidateRect(window, nullptr, FALSE);
+		}
+	}
+
+	void PeekNavigate(int dx, int dy)
+	{
+		const PadNeighbors& neighbors = kPadNeighbors[g_app.peekSlotIndex];
+		int target = -1;
+		if (dy < 0) target = neighbors.up;
+		else if (dy > 0) target = neighbors.down;
+		else if (dx < 0) target = neighbors.left;
+		else if (dx > 0) target = neighbors.right;
+		if (target >= 0 && static_cast<size_t>(target) != g_app.peekSlotIndex)
+		{
+			g_app.peekSlotIndex = static_cast<size_t>(target);
+			TriggerPeekTap();
+			PlayNavigateSound();
+			if (g_peekShown && g_peekWindow)
+				PaintPeekWindow(g_peekWindow);
+		}
+	}
 
 	// The peek's layout is NOT a scaled copy of kPadCells: the overlay packs
 	// the toypad into a 900x610 panel, while the HUD pushes the two side
@@ -8693,39 +9334,91 @@ void UpdateInputOwnership(HWND window);
 			// Caught mid-dismiss - turn the fade around in place; the window
 			// is already positioned and its cells are already built.
 			BeginPeekFade(false, PeekShownFraction());
+			if (IsPeekInteractive())
+			{
+				g_tickIntervalMs.store(kTickIntervalVisibleMs, std::memory_order_relaxed);
+				UpdateInputOwnership(g_mainWindow);
+			}
 			PaintPeekWindow(g_peekWindow);
 			return;
 		}
 
-		// Spread across whatever monitor the game is on. The foreground
-		// window is the game in every case that matters here (the picker is
-		// hidden whenever the HUD is up), with the last known one and then
-		// the primary monitor as fallbacks.
-		HWND reference = GetForegroundWindow();
-		if (!reference || reference == g_mainWindow || reference == g_peekWindow)
-		{
-			reference = (g_app.previousForegroundWindow && IsWindow(g_app.previousForegroundWindow))
-				? g_app.previousForegroundWindow
-				: nullptr;
-		}
-		HMONITOR monitor = MonitorFromWindow(reference ? reference : g_peekWindow,
-			MONITOR_DEFAULTTOPRIMARY);
-		MONITORINFO info{};
-		info.cbSize = sizeof(info);
-		if (!GetMonitorInfoW(monitor, &info))
-			return;
+		// Sync live portal occupancy from lego-dimensions-pc so restored figures
+		// from portal.json are immediately visible and swappable.
+		const HWND pcPort = FindPcPortWindow();
+		if (pcPort || g_pcPortProtocolDetected.load(std::memory_order_relaxed))
+			SyncPadStateFromPort();
 
-		const int width = info.rcMonitor.right - info.rcMonitor.left;
-		const int height = info.rcMonitor.bottom - info.rcMonitor.top;
+		// Smart initial focus: if the remembered slot is empty, auto-focus the
+		// first occupied slot so 1-tap zone moves (LB/Y/RB) work immediately.
+		if (!g_app.padState[g_app.peekSlotIndex].occupied)
+		{
+			for (size_t i = 0; i < 7; ++i)
+			{
+				if (g_app.padState[i].occupied)
+				{
+					g_app.peekSlotIndex = i;
+					break;
+				}
+			}
+		}
+		g_peekHoldingSource = false;
+
+		// Prefer the game's client viewport when lego_dimensions.exe is running
+		// (handles 21:9, windowed mode, and multi-monitor cleanly); fall back to
+		// the foreground window's monitor otherwise.
+		RECT bounds{};
+		bool hasBounds = false;
+		if (pcPort && !IsIconic(pcPort))
+		{
+			RECT clientRect{};
+			if (GetClientRect(pcPort, &clientRect))
+			{
+				POINT tl{clientRect.left, clientRect.top};
+				POINT br{clientRect.right, clientRect.bottom};
+				if (ClientToScreen(pcPort, &tl) && ClientToScreen(pcPort, &br) &&
+					(br.x - tl.x) >= 640 && (br.y - tl.y) >= 360)
+				{
+					bounds = RECT{tl.x, tl.y, br.x, br.y};
+					hasBounds = true;
+				}
+			}
+		}
+		if (!hasBounds)
+		{
+			HWND reference = GetForegroundWindow();
+			if (!reference || reference == g_mainWindow || reference == g_peekWindow)
+			{
+				reference = (g_app.previousForegroundWindow && IsWindow(g_app.previousForegroundWindow))
+					? g_app.previousForegroundWindow
+					: nullptr;
+			}
+			HMONITOR monitor = MonitorFromWindow(reference ? reference : g_peekWindow,
+				MONITOR_DEFAULTTOPRIMARY);
+			MONITORINFO info{};
+			info.cbSize = sizeof(info);
+			if (!GetMonitorInfoW(monitor, &info))
+				return;
+			bounds = info.rcMonitor;
+		}
+
+		const int width = bounds.right - bounds.left;
+		const int height = bounds.bottom - bounds.top;
 		if (width <= 0 || height <= 0)
 			return;
 
 		g_peekCells = ComputePeekCells(width, height);
-		SetWindowPos(g_peekWindow, HWND_TOPMOST, info.rcMonitor.left, info.rcMonitor.top,
+		SetWindowPos(g_peekWindow, HWND_TOPMOST, bounds.left, bounds.top,
 			width, height, SWP_NOACTIVATE);
 
 		g_peekShown = true;
+		g_peekHiding = false;
 		BeginPeekFade(false, 0.0f);
+		if (IsPeekInteractive())
+		{
+			g_tickIntervalMs.store(kTickIntervalVisibleMs, std::memory_order_relaxed);
+			UpdateInputOwnership(g_mainWindow);
+		}
 		// The first presented frame has to already be the faded-in one, so
 		// paint before showing rather than after.
 		PaintPeekWindow(g_peekWindow);
@@ -8739,6 +9432,7 @@ void UpdateInputOwnership(HWND window);
 	// like a bug) and when the size setting changes underneath the HUD.
 	void HidePeekWindow(bool immediate)
 	{
+		g_peekHoldingSource = false;
 		if (!g_peekShown)
 			return;
 		if (immediate)
@@ -8748,11 +9442,17 @@ void UpdateInputOwnership(HWND window);
 			g_peekShown = false;
 			g_peekHiding = false;
 			g_peekFadeStart = 0;
+			if (!g_app.overlayVisible)
+				g_tickIntervalMs.store(kTickIntervalHiddenMs, std::memory_order_relaxed);
+			UpdateInputOwnership(g_mainWindow);
 			return;
 		}
 		if (g_peekHiding)
 			return;
 		BeginPeekFade(true, PeekShownFraction());
+		// Release gameplay input ownership immediately on dismissal (the port's
+		// PadHeldSinceFocus masks any still-held buttons until lifted).
+		UpdateInputOwnership(g_mainWindow);
 		PaintPeekWindow(g_peekWindow);
 	}
 
@@ -8840,19 +9540,58 @@ void UpdateInputOwnership(HWND window);
 		if (g_app.ledMirrorEnabled)
 			DrawLedRegionGlows(g, g_peekCells, 1);
 
+		const bool interactive = IsPeekInteractive();
+		g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+		// Render each pad using the exact same visual pipeline as the main app's
+		// DrawPad() (two-pass blurred kSelectionGlow / kMoveSourceGlow halos,
+		// 5% selection spring, and native glossy RenderPad art).
 		for (size_t index = 0; index < g_peekCells.size(); ++index)
 		{
 			const RECT& cell = g_peekCells[index];
 			const PadSlot& slot = g_app.padState[index];
-			// No selection or move-source states here: nothing is focused on
-			// a HUD nobody can navigate, so a pad is simply empty or loaded.
+			const bool selected = interactive && index == g_app.peekSlotIndex;
+			const bool isMoveSource = interactive && g_peekHoldingSource && index == g_peekMoveSourceIndex;
+
+			PadVisual visual;
+			if (isMoveSource)
+				visual = PadVisual::MoveSource;
+			else if (selected && slot.occupied)
+				visual = PadVisual::OccupiedSelected;
+			else if (selected)
+				visual = PadVisual::IdleSelected;
+			else if (slot.occupied)
+				visual = PadVisual::Occupied;
+			else
+				visual = PadVisual::Idle;
+
+			const float scale = selected ? PeekTapScale() : 1.0f;
+			const float cx = (cell.left + cell.right) * 0.5f;
+			const float cy = (cell.top + cell.bottom) * 0.5f;
+
+			if (selected)
+			{
+				Gdiplus::Bitmap* glow = RenderFocusGlow(
+					static_cast<int>(cell.right - cell.left), static_cast<int>(cell.bottom - cell.top),
+					index == 1 ? FocusShape::Circle : FocusShape::RoundedPad, kSelectionGlow);
+				DrawImageScaledAbout(g, glow, static_cast<float>(cell.left - kFocusGlowMargin),
+					static_cast<float>(cell.top - kFocusGlowMargin), cx, cy, scale, PeekGlowAlpha());
+			}
+			if (isMoveSource)
+			{
+				Gdiplus::Bitmap* glow = RenderFocusGlow(
+					static_cast<int>(cell.right - cell.left), static_cast<int>(cell.bottom - cell.top),
+					index == 1 ? FocusShape::Circle : FocusShape::RoundedPad, kMoveSourceGlow);
+				g.DrawImage(glow, static_cast<int>(cell.left) - kFocusGlowMargin,
+					static_cast<int>(cell.top) - kFocusGlowMargin);
+			}
+
 			Gdiplus::Bitmap* pad = RenderPad(static_cast<int>(index), cell,
-				slot.occupied ? PadVisual::Occupied : PadVisual::Idle,
-				slot.occupied ? slot.ringColor : 0, PadUsesLedOutline(index));
+				visual, slot.occupied ? slot.ringColor : 0, PadUsesLedOutline(index));
 			if (pad)
 			{
-				g.DrawImage(pad, static_cast<int>(cell.left) - kPadGlowMargin,
-					static_cast<int>(cell.top) - kPadGlowMargin);
+				DrawImageScaledAbout(g, pad, static_cast<float>(cell.left - kPadGlowMargin),
+					static_cast<float>(cell.top - kPadGlowMargin), cx, cy, scale);
 			}
 		}
 
@@ -8867,18 +9606,235 @@ void UpdateInputOwnership(HWND window);
 			const RECT& cell = g_peekCells[index];
 			const int cellWidth = cell.right - cell.left;
 			const int cellHeight = cell.bottom - cell.top;
-			// Same 80%-of-the-shorter-side portrait as the overlay's pads;
-			// the bounds are wider here because the HUD is sized off the
-			// monitor rather than a fixed 900x610 panel.
 			const int diameter = std::clamp(
 				static_cast<int>(std::min(cellWidth, cellHeight) * 0.80f), 32, 512);
 			Gdiplus::Bitmap* portrait = RenderPortrait(slot.portraitResourceId, slot.ringColor,
 				false, diameter);
 			if (portrait)
 			{
-				g.DrawImage(portrait,
-					static_cast<int>(cell.left) + (cellWidth - diameter) / 2 - kPortraitMargin,
-					static_cast<int>(cell.top) + (cellHeight - diameter) / 2 - kPortraitMargin);
+				const float scale = (interactive && index == g_app.peekSlotIndex) ? PeekTapScale() : 1.0f;
+				const float cx = (cell.left + cell.right) * 0.5f;
+				const float cy = (cell.top + cell.bottom) * 0.5f;
+				DrawImageScaledAbout(g, portrait,
+					static_cast<float>(cell.left + (cellWidth - diameter) / 2 - kPortraitMargin),
+					static_cast<float>(cell.top + (cellHeight - diameter) / 2 - kPortraitMargin),
+					cx, cy, scale);
+			}
+		}
+
+		// Glossy glass badges and hint bar styled identically to the main app's
+		// RenderPill / DrawButtonHint, using real bundled controller icons & keycaps.
+		if (interactive)
+		{
+			const float uiScale = std::clamp(height / 1080.0f, 0.78f, 1.55f);
+			const bool kb = UseKeyboardHints();
+			const float badgeFontPx = std::round(15.0f * uiScale);
+			const float titleFontPx = std::round(18.5f * uiScale);
+			const float hintFontPx = std::round(15.0f * uiScale);
+			Gdiplus::Font badgeFont(g_uiFontFamily, badgeFontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+			Gdiplus::Font titleFont(g_uiFontFamily, titleFontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+			Gdiplus::Font hintFont(g_uiFontFamily, hintFontPx, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+			Gdiplus::StringFormat centerFmt(Gdiplus::StringFormatFlagsNoWrap);
+			centerFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+			centerFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+			Gdiplus::StringFormat nearFmt(Gdiplus::StringFormatFlagsNoWrap);
+			nearFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+			nearFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+			auto measureStr = [&](const std::wstring& s, Gdiplus::Font& font) -> float {
+				if (s.empty())
+					return 0.0f;
+				Gdiplus::RectF box{};
+				g.MeasureString(s.c_str(), -1, &font, Gdiplus::PointF(0.0f, 0.0f), &nearFmt, &box);
+				return box.Width;
+			};
+
+			// Matches RenderPill()'s dark glass gradient + top sheen + crisp border.
+			auto drawGlassPillBg = [&](float x, float y, float w, float h, bool accentBlue) {
+				const Gdiplus::RectF rect(x, y, w, h);
+				Gdiplus::GraphicsPath path;
+				AddRoundedRectPath(path, rect, h * 0.5f);
+
+				Gdiplus::LinearGradientBrush fill(rect,
+					accentBlue ? Gdiplus::Color(232, 24, 42, 68) : Gdiplus::Color(226, 22, 27, 38),
+					accentBlue ? Gdiplus::Color(232, 13, 22, 38) : Gdiplus::Color(226, 12, 15, 22),
+					Gdiplus::LinearGradientModeVertical);
+				g.FillPath(&fill, &path);
+
+				Gdiplus::Region clip(&path);
+				g.SetClip(&clip);
+				Gdiplus::LinearGradientBrush gloss(
+					Gdiplus::RectF(x, y, w, h * 0.55f),
+					Gdiplus::Color(52, 255, 255, 255), Gdiplus::Color(0, 255, 255, 255),
+					Gdiplus::LinearGradientModeVertical);
+				g.FillRectangle(&gloss, x, y, w, h * 0.55f);
+				g.ResetClip();
+
+				Gdiplus::Pen borderPen(
+					accentBlue
+						? Gdiplus::Color(235, GetRValue(kMoveSourceGlow), GetGValue(kMoveSourceGlow), GetBValue(kMoveSourceGlow))
+						: Gdiplus::Color(195, 104, 114, 132),
+					1.5f);
+				borderPen.SetLineJoin(Gdiplus::LineJoinRound);
+				g.DrawPath(&borderPen, &path);
+			};
+
+			// Compact zone badges (Left / Center / Right) with real button icons / keycaps.
+			auto drawZoneBadge = [&](float cx, float topY, ButtonMask mask, const wchar_t* kbKey, const wchar_t* label) {
+				const float pillH = std::round(30.0f * uiScale);
+				const float iconH = std::round(20.0f * uiScale);
+				const float padX = std::round(13.0f * uiScale);
+				const float gap = std::round(6.0f * uiScale);
+				const float iconW = kb
+					? DrawHintKeycap(g, kbKey, 0.0f, 0.0f, iconH, false)
+					: DrawPadButtonMask(g, mask, 0.0f, 0.0f, iconH, false);
+				const float textW = measureStr(label, badgeFont);
+				const float pillW = padX * 2.0f + iconW + gap + textW;
+				const float x = cx - pillW * 0.5f;
+				drawGlassPillBg(x, topY, pillW, pillH, false);
+				const float curX = x + padX;
+				const float iconY = topY + (pillH - iconH) * 0.5f;
+				if (kb)
+					DrawHintKeycap(g, kbKey, curX, iconY, iconH, true);
+				else
+					DrawPadButtonMask(g, mask, curX, iconY, iconH, true);
+				Gdiplus::SolidBrush txt(Gdiplus::Color(242, 236, 240, 248));
+				g.DrawString(label, -1, &badgeFont,
+					Gdiplus::RectF(curX + iconW + gap, topY, textW + 6.0f, pillH), &nearFmt, &txt);
+			};
+
+			const float badgeH = std::round(30.0f * uiScale);
+			const float leftCx = (g_peekCells[0].left + g_peekCells[0].right) * 0.5f;
+			drawZoneBadge(leftCx, static_cast<float>(g_peekCells[0].top) - badgeH - 16.0f * uiScale,
+				XINPUT_GAMEPAD_LEFT_SHOULDER, L"1", L"Left");
+
+			const float centerCx = (g_peekCells[1].left + g_peekCells[1].right) * 0.5f;
+			drawZoneBadge(centerCx, static_cast<float>(g_peekCells[1].bottom) + 16.0f * uiScale,
+				XINPUT_GAMEPAD_Y, L"2", L"Center");
+
+			const float rightCx = (g_peekCells[2].left + g_peekCells[2].right) * 0.5f;
+			drawZoneBadge(rightCx, static_cast<float>(g_peekCells[2].top) - badgeH - 16.0f * uiScale,
+				XINPUT_GAMEPAD_RIGHT_SHOULDER, L"3", L"Right");
+
+			// Bottom-center focused figure pill.
+			const PadSlot& focused = g_app.padState[g_app.peekSlotIndex];
+			std::wstring banner;
+			if (g_peekHoldingSource && g_peekMoveSourceIndex < 7)
+			{
+				const std::wstring& srcName = g_app.padState[g_peekMoveSourceIndex].figureName;
+				banner = L"Moving " + (srcName.empty() ? std::wstring(L"Figure") : srcName) +
+					L"  \u2192  " + kSlots[g_app.peekSlotIndex].label;
+			}
+			else if (focused.occupied)
+			{
+				banner = focused.figureName + L"  \u2014  " + kSlots[g_app.peekSlotIndex].label;
+			}
+			else
+			{
+				banner = std::wstring(kSlots[g_app.peekSlotIndex].label) + L"  (Empty)";
+			}
+
+			// Bottom-center icon-based control hint pill (zero raw UTF-8 separators!).
+			struct PeekHintItem
+			{
+				ButtonMask mask1 = 0;
+				ButtonMask mask2 = 0;
+				ButtonMask mask3 = 0;
+				const wchar_t* kbKey = nullptr;
+				const wchar_t* label = nullptr;
+			};
+			std::vector<PeekHintItem> items;
+			if (g_peekHoldingSource)
+			{
+				items.push_back({EffectiveConfirmMask(), 0, 0, L"Enter", L"Drop / Swap"});
+				items.push_back({XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_RIGHT_SHOULDER, L"1-3", L"Zone"});
+				items.push_back({EffectiveBackMask(), 0, 0, L"Esc", L"Cancel"});
+			}
+			else
+			{
+				items.push_back({EffectiveConfirmMask(), 0, 0, L"Enter", focused.occupied ? L"Move" : L"Load"});
+				items.push_back({XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_RIGHT_SHOULDER, L"1-3", L"Zone"});
+				items.push_back({XINPUT_GAMEPAD_X, 0, 0, L"Del", focused.occupied ? L"Clear" : L"Catalog"});
+				items.push_back({XINPUT_GAMEPAD_START, 0, 0, L"Tab", L"Full menu"});
+			}
+
+			const float hintIconH = std::round(22.0f * uiScale);
+			const float iconTextGap = std::round(6.0f * uiScale);
+			const float iconJoinGap = std::round(3.0f * uiScale);
+			const float itemGap = std::round(18.0f * uiScale);
+			const float hintPadX = std::round(18.0f * uiScale);
+			auto measureItem = [&](const PeekHintItem& it) -> float {
+				float iw = 0.0f;
+				if (kb)
+				{
+					iw = DrawHintKeycap(g, it.kbKey, 0.0f, 0.0f, hintIconH, false);
+				}
+				else
+				{
+					if (it.mask1) iw += DrawPadButtonMask(g, it.mask1, 0.0f, 0.0f, hintIconH, false);
+					if (it.mask2) iw += iconJoinGap + DrawPadButtonMask(g, it.mask2, 0.0f, 0.0f, hintIconH, false);
+					if (it.mask3) iw += iconJoinGap + DrawPadButtonMask(g, it.mask3, 0.0f, 0.0f, hintIconH, false);
+				}
+				return iw + iconTextGap + measureStr(it.label, hintFont);
+			};
+
+			float hintsTotalW = hintPadX * 2.0f;
+			for (size_t i = 0; i < items.size(); ++i)
+			{
+				if (i > 0) hintsTotalW += itemGap;
+				hintsTotalW += measureItem(items[i]);
+			}
+
+			const float bannerH = std::round(36.0f * uiScale);
+			const float hintH = std::round(34.0f * uiScale);
+			const float bannerW = std::max(measureStr(banner, titleFont) + std::round(40.0f * uiScale),
+				std::min(hintsTotalW, std::round(360.0f * uiScale)));
+			const float bottomMargin = height * kPeekMarginYFraction;
+			const float hintTop = static_cast<float>(height) - bottomMargin - hintH;
+			const float bannerTop = hintTop - bannerH - 8.0f * uiScale;
+
+			drawGlassPillBg(width * 0.5f - bannerW * 0.5f, bannerTop, bannerW, bannerH, g_peekHoldingSource);
+			{
+				Gdiplus::SolidBrush txt(Gdiplus::Color(250, 246, 249, 255));
+				g.DrawString(banner.c_str(), -1, &titleFont,
+					Gdiplus::RectF(width * 0.5f - bannerW * 0.5f + 12.0f, bannerTop, bannerW - 24.0f, bannerH),
+					&centerFmt, &txt);
+			}
+
+			const float hintLeft = width * 0.5f - hintsTotalW * 0.5f;
+			drawGlassPillBg(hintLeft, hintTop, hintsTotalW, hintH, false);
+			float curX = hintLeft + hintPadX;
+			const float iconY = hintTop + (hintH - hintIconH) * 0.5f;
+			Gdiplus::SolidBrush hintBrush(Gdiplus::Color(230, 214, 222, 234));
+			for (size_t i = 0; i < items.size(); ++i)
+			{
+				if (i > 0)
+					curX += itemGap;
+				const auto& it = items[i];
+				if (kb)
+				{
+					curX += DrawHintKeycap(g, it.kbKey, curX, iconY, hintIconH, true);
+				}
+				else
+				{
+					if (it.mask1)
+						curX += DrawPadButtonMask(g, it.mask1, curX, iconY, hintIconH, true);
+					if (it.mask2)
+					{
+						curX += iconJoinGap;
+						curX += DrawPadButtonMask(g, it.mask2, curX, iconY, hintIconH, true);
+					}
+					if (it.mask3)
+					{
+						curX += iconJoinGap;
+						curX += DrawPadButtonMask(g, it.mask3, curX, iconY, hintIconH, true);
+					}
+				}
+				curX += iconTextGap;
+				const float lw = measureStr(it.label, hintFont);
+				g.DrawString(it.label, -1, &hintFont,
+					Gdiplus::RectF(curX, hintTop, lw + 6.0f, hintH), &nearFmt, &hintBrush);
+				curX += lw;
 			}
 		}
 
@@ -8915,6 +9871,15 @@ void UpdateInputOwnership(HWND window);
 				0, kLedIntensityLevels - 1)));
 		}
 		mix(g_app.ledMirrorEnabled ? 1u : 0u);
+		mix(static_cast<uint64_t>(g_app.peekMode));
+		mix(static_cast<uint64_t>(g_app.peekSlotIndex));
+		mix(g_peekHoldingSource ? 1u : 0u);
+		mix(static_cast<uint64_t>(g_peekMoveSourceIndex));
+		mix(g_app.lastInputWasKeyboard ? 1u : 0u);
+		mix(static_cast<uint64_t>(g_app.detectedButtonStyle));
+		mix(static_cast<uint64_t>(g_app.buttonStyleChoice));
+		if (PeekTapActive())
+			mix(static_cast<uint64_t>(GetTickCount() / 16) ^ 0xA5A5u);
 		return signature;
 	}
 
@@ -9050,18 +10015,181 @@ void UpdateInputOwnership(HWND window);
 
 	void UpdatePeekHold(bool anyConnected, ButtonMask heldButtons)
 	{
-		const bool controllerWants = g_app.buttonSneakPeek != 0 && anyConnected &&
-			(heldButtons & g_app.buttonSneakPeek) == g_app.buttonSneakPeek;
-		const bool wants = g_app.peekSizeChoice != 0 &&
+		const bool canRun = g_app.peekSizeChoice != 0 &&
 			!g_app.overlayVisible &&
 			!g_app.capturingShortcut &&
 			g_app.capturingBindingIndex < 0 &&
-			g_app.capturingKeyIndex < 0 &&
-			(controllerWants || KeyboardSneakPeekHeld());
-		if (wants)
+			g_app.capturingKeyIndex < 0;
+		const bool controllerHeld = g_app.buttonSneakPeek != 0 && anyConnected &&
+			(heldButtons & g_app.buttonSneakPeek) == g_app.buttonSneakPeek;
+		const bool keyboardHeld = KeyboardSneakPeekHeld();
+
+		if (!canRun)
+		{
+			g_peekToggledOn = false;
+			g_peekPrevControllerHeld = controllerHeld;
+			g_peekPrevKeyboardHeld = keyboardHeld;
+			HidePeekWindow(false);
+			return;
+		}
+
+		if (g_app.peekMode == 1)
+		{
+			// Toggle Quick-Swap mode: tap Sneak Peek to open/close; also dismiss if
+			// the player Alt-Tabs away from the game.
+			const bool rising = (controllerHeld && !g_peekPrevControllerHeld) ||
+				(keyboardHeld && !g_peekPrevKeyboardHeld);
+			if (rising)
+				g_peekToggledOn = !g_peekToggledOn;
+			if (g_peekToggledOn)
+			{
+				if (HWND pcPort = FindPcPortWindow())
+				{
+					const HWND fg = GetForegroundWindow();
+					if (fg && fg != pcPort && fg != g_mainWindow && fg != g_peekWindow)
+						g_peekToggledOn = false;
+				}
+			}
+			g_peekPrevControllerHeld = controllerHeld;
+			g_peekPrevKeyboardHeld = keyboardHeld;
+			if (g_peekToggledOn)
+				ShowPeekWindow();
+			else
+				HidePeekWindow(false);
+			return;
+		}
+
+		// Hold modes (0 = Hold Quick-Swap, 2 = View only Hold).
+		g_peekToggledOn = false;
+		g_peekPrevControllerHeld = controllerHeld;
+		g_peekPrevKeyboardHeld = keyboardHeld;
+		if (controllerHeld || keyboardHeld)
 			ShowPeekWindow();
 		else
 			HidePeekWindow(false);
+	}
+
+	void HandlePeekControllerInput(HWND window, ButtonMask combinedPressed,
+		bool stickUp, bool stickDown, bool stickLeft, bool stickRight)
+	{
+		static DWORD s_peekLastNav = 0;
+		static int s_peekNavMoves = 0;
+
+		if (!g_peekShown || g_peekHiding || g_app.overlayVisible || !IsPeekInteractive())
+		{
+			s_peekNavMoves = 0;
+			return;
+		}
+
+		const DWORD now = GetTickCount();
+		const int dxEdge = (combinedPressed & XINPUT_GAMEPAD_DPAD_RIGHT ? 1 : 0)
+			- (combinedPressed & XINPUT_GAMEPAD_DPAD_LEFT ? 1 : 0);
+		const int dyEdge = (combinedPressed & XINPUT_GAMEPAD_DPAD_UP ? -1 : 0)
+			- (combinedPressed & XINPUT_GAMEPAD_DPAD_DOWN ? -1 : 0);
+		const bool anyDir = stickUp || stickDown || stickLeft || stickRight;
+
+		if (dxEdge != 0 || dyEdge != 0)
+		{
+			PeekNavigate(dxEdge, dyEdge);
+			s_peekLastNav = now;
+			s_peekNavMoves = 1;
+		}
+		else if (anyDir)
+		{
+			constexpr DWORD kPeekInitialRepeatMs = 260;
+			constexpr DWORD kPeekRepeatMs = 135;
+			if (s_peekNavMoves == 0 ||
+				now - s_peekLastNav >= (s_peekNavMoves <= 1 ? kPeekInitialRepeatMs : kPeekRepeatMs))
+			{
+				const int dx = stickLeft ? -1 : (stickRight ? 1 : 0);
+				const int dy = stickUp ? -1 : (stickDown ? 1 : 0);
+				if (dx != 0 || dy != 0)
+				{
+					PeekNavigate(dx, dy);
+					s_peekLastNav = now;
+					++s_peekNavMoves;
+				}
+			}
+		}
+		else
+		{
+			s_peekNavMoves = 0;
+		}
+
+		// Direct 1-button zone moves (Left = LB, Center = Y, Right = RB).
+		if (combinedPressed & XINPUT_GAMEPAD_LEFT_SHOULDER)
+			PeekSendToZone(2);
+		else if (combinedPressed & XINPUT_GAMEPAD_Y)
+			PeekSendToZone(1);
+		else if (combinedPressed & XINPUT_GAMEPAD_RIGHT_SHOULDER)
+			PeekSendToZone(3);
+		else if (combinedPressed & EffectiveConfirmMask())
+			PeekConfirmAction(window);
+		else if (combinedPressed & XINPUT_GAMEPAD_X)
+			PeekClearOrLoadAction(window);
+		else if (combinedPressed & EffectiveBackMask())
+		{
+			if (g_peekHoldingSource)
+			{
+				g_peekHoldingSource = false;
+				PlayNavigateSound();
+				if (g_peekWindow)
+					PaintPeekWindow(g_peekWindow);
+			}
+			else if (g_app.peekMode == 1)
+			{
+				g_peekToggledOn = false;
+				HidePeekWindow(false);
+			}
+		}
+		else if (combinedPressed & XINPUT_GAMEPAD_START)
+		{
+			g_app.slotIndex = g_app.peekSlotIndex;
+			g_peekToggledOn = false;
+			HidePeekWindow(true);
+			ShowOverlay(window);
+		}
+	}
+
+	bool HandlePeekKeyDown(HWND window, WPARAM wParam)
+	{
+		if (g_app.overlayVisible || !g_peekShown || g_peekHiding || !IsPeekInteractive())
+			return false;
+		g_app.lastInputWasKeyboard = true;
+		switch (wParam)
+		{
+		case VK_UP: case 'W': PeekNavigate(0, -1); return true;
+		case VK_DOWN: case 'S': PeekNavigate(0, 1); return true;
+		case VK_LEFT: case 'A': PeekNavigate(-1, 0); return true;
+		case VK_RIGHT: case 'D': PeekNavigate(1, 0); return true;
+		case '1': case VK_NUMPAD1: PeekSendToZone(2); return true;
+		case '2': case VK_NUMPAD2: PeekSendToZone(1); return true;
+		case '3': case VK_NUMPAD3: PeekSendToZone(3); return true;
+		case VK_RETURN: case VK_SPACE: PeekConfirmAction(window); return true;
+		case VK_DELETE: case VK_BACK: PeekClearOrLoadAction(window); return true;
+		case VK_TAB:
+			g_app.slotIndex = g_app.peekSlotIndex;
+			g_peekToggledOn = false;
+			HidePeekWindow(true);
+			ShowOverlay(window);
+			return true;
+		case VK_ESCAPE:
+			if (g_peekHoldingSource)
+			{
+				g_peekHoldingSource = false;
+				PlayNavigateSound();
+				if (g_peekWindow)
+					PaintPeekWindow(g_peekWindow);
+			}
+			else if (g_app.peekMode == 1)
+			{
+				g_peekToggledOn = false;
+				HidePeekWindow(false);
+			}
+			return true;
+		default:
+			return false;
+		}
 	}
 
 	LRESULT CALLBACK PeekWindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -10974,17 +12102,26 @@ void PollController(HWND window)
 		}
 
 		// Global toggle: evaluated every tick regardless of focus/visibility so
-		// it also works while Cemu (not this app) owns the foreground window.
-		// Any connected controller can trigger it.
+		// it also works while the game (not this app) owns the foreground window.
+		// Debounced by 250ms against kPortControllerOpen so Back/Select never
+		// double-toggles when lego_dimensions.exe also relays it over IPC.
 		if (g_app.shortcutType == ShortcutType::Controller && g_app.shortcutControllerMask != 0)
 		{
 			const bool matchNow = anyConnected && (combinedButtons & g_app.shortcutControllerMask) == g_app.shortcutControllerMask;
 			const bool matchBefore = (previousCombined & g_app.shortcutControllerMask) == g_app.shortcutControllerMask;
-			if (matchNow && !matchBefore)
+			if (matchNow && !matchBefore && (GetTickCount() - g_lastToggleTick) >= 250)
 			{
+				g_lastToggleTick = GetTickCount();
 				ToggleOverlay(window);
 				return;
 			}
+		}
+
+		// Interactive Sneak Peek Quick-Swap controller navigation while picker is hidden.
+		if (!g_app.overlayVisible && g_peekShown && !g_peekHiding && IsPeekInteractive() && anyConnected)
+		{
+			HandlePeekControllerInput(window, combinedPressed, stickUp, stickDown, stickLeft, stickRight);
+			return;
 		}
 
 		// A dismissed overlay keeps painting (and keeps input ownership) for
@@ -12663,11 +13800,42 @@ if (changed)
 	{
 		switch (message)
 		{
+		case WM_MOUSEACTIVATE:
+			if (g_nativeNonActivatingMode)
+				return MA_NOACTIVATE;
+			return DefWindowProcW(window, message, wParam, lParam);
+		case kPortControllerOpen:
+		case kPortShowMessage:
+		{
+			const DWORD now = GetTickCount();
+			if ((now - g_lastToggleTick) >= 250)
+			{
+				g_lastToggleTick = now;
+				if (message == kPortShowMessage)
+					ShowOverlay(window);
+				else
+					ToggleOverlay(window);
+			}
+			return 0;
+		}
+		case kSyncSnapshotMessage:
+			SyncPadStateFromPort();
+			return 0;
 		case WM_PAINT:
 			Paint(window);
 			return 0;
 		case WM_KEYDOWN:
 		{
+			if (HandlePeekKeyDown(window, wParam))
+				return 0;
+			if (g_nativeNonActivatingMode && g_app.overlayVisible && !g_overlayHiding &&
+				wParam == VK_TAB && (lParam & (1 << 30)) == 0 &&
+				g_app.capturingKeyIndex < 0 && g_app.capturingBindingIndex < 0 && !g_app.capturingShortcut)
+			{
+				g_lastToggleTick = GetTickCount();
+				HideOverlay(window);
+				return 0;
+			}
 			if (g_app.capturingKeyIndex >= 0)
 			{
 				const size_t index = static_cast<size_t>(g_app.capturingKeyIndex);
@@ -13047,9 +14215,23 @@ if (changed)
 			return 0;
 		case kTickMessage:
 		{
+			if (g_parentProcessHandle)
+			{
+				static DWORD s_lastParentCheck = 0;
+				const DWORD now = GetTickCount();
+				if (now - s_lastParentCheck >= 500)
+				{
+					s_lastParentCheck = now;
+					if (WaitForSingleObject(g_parentProcessHandle, 0) == WAIT_OBJECT_0)
+					{
+						DestroyWindow(window);
+						return 0;
+					}
+				}
+			}
 			if (g_focusRetryTicks > 0)
 			{
-				if (!g_app.overlayVisible || g_overlayHiding ||
+				if (!g_app.overlayVisible || g_overlayHiding || g_nativeNonActivatingMode ||
 					(GetForegroundWindow() == window && GetFocus() == window))
 					g_focusRetryTicks = 0;
 				else
@@ -13061,14 +14243,24 @@ if (changed)
 			// Polled rather than left to WM_ACTIVATEAPP alone: the Alt+Tab
 			// switcher and the Start menu take the foreground without that
 			// message reliably reaching a layered tool window. Anything in
-			// front that is not this process means the player went elsewhere.
+			// front that is not this process (or the native PC port in
+			// non-activating mode) means the player went elsewhere.
 			if (g_app.overlayVisible && !g_overlayHiding && !g_handingFocusBack)
 			{
 				const HWND foreground = GetForegroundWindow();
 				DWORD foregroundPid = 0;
 				if (foreground)
 					GetWindowThreadProcessId(foreground, &foregroundPid);
-				if (foregroundPid == GetCurrentProcessId())
+				if (g_nativeNonActivatingMode)
+				{
+					const HWND pcPort = FindPcPortWindow();
+					if (foreground && foreground != pcPort && foregroundPid != GetCurrentProcessId())
+					{
+						g_returnFocusOnHide = false;
+						HideOverlay(window);
+					}
+				}
+				else if (foregroundPid == GetCurrentProcessId())
 					g_hadFocusSinceShow = true;
 				else if (g_hadFocusSinceShow && foreground)
 				{
@@ -13186,6 +14378,16 @@ if (changed)
 			RemoveTrayIcon(window);
 			StopWebServer();
 			StopLedPoll();
+			{
+				std::lock_guard lock(g_socketMutex);
+				CloseCmdSocketLocked();
+			}
+			RemovePropW(window, kInputOwnerProperty);
+			if (g_parentProcessHandle)
+			{
+				CloseHandle(g_parentProcessHandle);
+				g_parentProcessHandle = nullptr;
+			}
 			if (g_inputOwnershipEvent)
 			{
 				ResetEvent(g_inputOwnershipEvent);
@@ -13231,7 +14433,43 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	if (!instanceMutex || GetLastError() == ERROR_ALREADY_EXISTS)
 		return 0;
 
-	SetProcessDPIAware();
+	// Prefer Per-Monitor DPI Awareness v2 so the overlay and Sneak Peek HUD
+	// render crisp at native resolution on 1440p/21:9/4K and multi-monitor setups.
+	{
+		using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+		HMODULE user32 = GetModuleHandleW(L"user32.dll");
+		auto setDpiCtx = user32 ? reinterpret_cast<SetDpiCtxFn>(
+			GetProcAddress(user32, "SetProcessDpiAwarenessContext")) : nullptr;
+		if (!setDpiCtx || !setDpiCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+			SetProcessDPIAware();
+	}
+
+	// Parse optional CLI flags passed by lego_dimensions.exe (--port <N>, --parent-pid <PID>, --background).
+	uint16_t cliPortOverride = 0;
+	DWORD cliParentPid = 0;
+	{
+		int argc = 0;
+		LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+		if (argv)
+		{
+			for (int i = 1; i < argc; ++i)
+			{
+				if (_wcsicmp(argv[i], L"--port") == 0 && i + 1 < argc)
+				{
+					const long p = wcstol(argv[++i], nullptr, 10);
+					if (p >= 1 && p <= 65535)
+						cliPortOverride = static_cast<uint16_t>(p);
+				}
+				else if (_wcsicmp(argv[i], L"--parent-pid") == 0 && i + 1 < argc)
+				{
+					cliParentPid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
+				}
+			}
+			LocalFree(argv);
+		}
+	}
+	if (cliParentPid != 0)
+		g_parentProcessHandle = OpenProcess(SYNCHRONIZE, FALSE, cliParentPid);
 
 	// Keep the overlay responsive while an emulator saturates the CPU: at
 	// normal priority the 8ms poll timer and repaints get starved into
@@ -13292,7 +14530,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 	// builds its display list.
 	BuildCustomTagList();
 	ApplyCustomOrderFromIni();
-	g_app.port = ReadPort();
+	g_app.port = cliPortOverride != 0 ? cliPortOverride : ReadPort();
+	BuildTagIdLookup();
 	LoadShortcutFromIni();
 	LoadInputSettingsFromIni();
 	LoadWindowSettingsFromIni();
@@ -13370,10 +14609,12 @@ g_app.status = std::to_wstring(embeddedTags) +
 	StartTickThread(window);
 
 	// Start the LED mirror poll: it reports the running game's pad glows so the
-	// overlay lights up like a physical toypad. It only talks when Cemu is up,
+	// overlay lights up like a physical toypad. It only talks when the game is up,
 	// and not at all when the Settings screen's "Toypad LEDs" row is Off.
 	if (g_app.ledMirrorEnabled)
 		StartLedPoll(window);
+	// Initial portal state sync (populates figures restored from portal.json if game is already up).
+	SyncPadStateFromPort();
 
 	// Start the web remote if enabled in settings; surface the phone address
 	// in the status line and the tray copy menu.
